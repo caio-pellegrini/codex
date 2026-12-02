@@ -9,6 +9,14 @@ If you want Codex in your code editor (VS Code, Cursor, Windsurf), <a href="http
 
 ---
 
+## Fork de Caio
+
+Este fork usa como base o Codex CLI 0.172.0. O `codex resume` abre o seletor visual com o histórico local das contas que compartilham o mesmo `CODEX_HOME`. A seleção de contas é opcional e usa os limites disponíveis entre os perfis habilitados. Use `codex account <apelido>` para escolher uma conta ao iniciar uma conversa.
+
+O [guia de instalação](SETUP.md) explica como compilar este fork, conectar as contas e configurar o notebook. A seção Quickstart abaixo apresenta os instaladores oficiais.
+
+A branch `caio/main` recebe as personalizações e a tag `caio-v0.172.0` identifica esta versão. Para portar as alterações, adicione o remoto oficial com `git remote add upstream https://github.com/openai/codex.git` se ele ainda não existir. Busque a versão desejada com `git fetch upstream tag rust-v<VERSÃO>`, integre a tag em uma branch de trabalho criada a partir de `caio/main` e rode o build e os testes do guia.
+
 ## Quickstart
 
 ### Installing and running Codex CLI
