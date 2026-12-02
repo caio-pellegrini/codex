@@ -173,8 +173,20 @@ pub struct RolloutTraceToml {
 
 /// Base config deserialized from ~/.codex/config.toml.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct AccountRoutingToml {
+    /// Account aliases available unless a folder has its own list.
+    pub accounts: Vec<String>,
+    /// Account aliases allowed under each configured absolute folder.
+    pub folders: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ConfigToml {
+    /// Opt-in local routing for interactive ChatGPT accounts. Only the user file is consulted.
+    pub account_routing: Option<AccountRoutingToml>,
+
     /// Optional override of model selection.
     pub model: Option<String>,
     /// Default Daybreak preference for new threads and non-interactive turns.

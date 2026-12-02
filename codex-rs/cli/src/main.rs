@@ -52,6 +52,7 @@ use supports_color::Stream;
 #[global_allocator]
 static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
+mod account_routing;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod app_cmd;
 mod app_server_proxy;
@@ -162,6 +163,12 @@ enum Subcommand {
 
     /// Manage login.
     Login(LoginCommand),
+
+    /// Manage named local ChatGPT accounts for interactive Codex.
+    Accounts(account_routing::AccountsCommand),
+
+    /// Start an interactive session with a specific named ChatGPT account.
+    Account(AccountCommand),
 
     /// Supply the existing Codex login to Git's credential-helper protocol.
     #[clap(hide = true)]
@@ -520,6 +527,17 @@ enum ExecpolicySubcommand {
     /// Check execpolicy files against a command.
     #[clap(name = "check")]
     Check(ExecPolicyCheckCommand),
+}
+
+#[derive(Debug, Parser)]
+struct AccountCommand {
+    /// Named account enabled for the project folder.
+    #[arg(value_name = "ACCOUNT")]
+    alias: String,
+
+    /// Optional user prompt to start the session.
+    #[arg(value_name = "PROMPT")]
+    prompt: Option<String>,
 }
 
 #[derive(Debug, Parser)]
@@ -1078,6 +1096,13 @@ async fn dispatch_cli(
         subcommand,
     } = config_override_args::try_parse_from(std::env::args_os())
         .unwrap_or_else(|error| error.exit());
+    if matches!(
+        &subcommand,
+        Some(Subcommand::Login(_) | Subcommand::Logout(_))
+    ) || matches!(&subcommand, Some(Subcommand::AppServer(server)) if server.subcommand.is_none())
+    {
+        account_routing::initialize_helper()?;
+    }
     // Retain the launch target through TUI exit, even if a launcher changes selection.
     let daemon_cli_executable = arg0_paths
         .codex_self_exe
@@ -1127,9 +1152,9 @@ async fn dispatch_cli(
         profile_v2_for_subcommand(&interactive, subcommand)?;
     }
 
-    let launch_tui = move |interactive, remote, auth_token_env, arg0_paths| async move {
+    let launch_tui = move |interactive, remote, auth_token_env, arg0_paths, account| async move {
         let exit_info =
-            run_interactive_tui(interactive, remote, auth_token_env, arg0_paths).await?;
+            run_interactive_tui(interactive, remote, auth_token_env, arg0_paths, account).await?;
         handle_app_exit(exit_info, daemon_cli_executable.as_deref())
     };
     let open_agents_overview = matches!(&subcommand, Some(Subcommand::Agents(_)));
@@ -1169,6 +1194,7 @@ async fn dispatch_cli(
                 root_remote,
                 root_remote_auth_token_env,
                 arg0_paths,
+                None,
             )));
         }
         Some(Subcommand::TcpTunnel(args)) if args.token_file.is_some() => {
@@ -1608,6 +1634,7 @@ async fn dispatch_cli(
                 remote.remote.or(root_remote),
                 remote.remote_auth_token_env.or(root_remote_auth_token_env),
                 arg0_paths,
+                None,
             )));
         }
         Some(Subcommand::Archive(cmd)) => {
@@ -1704,6 +1731,7 @@ async fn dispatch_cli(
                 remote.remote.or(root_remote),
                 remote.remote_auth_token_env.or(root_remote_auth_token_env),
                 arg0_paths,
+                None,
             )));
         }
         Some(Subcommand::GitCredential(mut args)) => {
@@ -1718,6 +1746,30 @@ async fn dispatch_cli(
                 eprintln!("{error}");
                 println!("quit=true\n");
             }
+        }
+        Some(Subcommand::Account(command)) => {
+            reject_remote_mode_for_subcommand(
+                root_remote.as_deref(),
+                root_remote_auth_token_env.as_deref(),
+                "account",
+            )?;
+            prepend_config_flags(&mut interactive.config_overrides, root_config_overrides);
+            interactive.prompt = command.prompt;
+            return Ok(Some(launch_tui(
+                interactive,
+                None,
+                None,
+                arg0_paths,
+                Some(command.alias),
+            )));
+        }
+        Some(Subcommand::Accounts(command)) => {
+            reject_remote_mode_for_subcommand(
+                root_remote.as_deref(),
+                root_remote_auth_token_env.as_deref(),
+                "accounts",
+            )?;
+            account_routing::accounts(command).await?;
         }
         Some(Subcommand::Login(mut login_cli)) => {
             reject_remote_mode_for_subcommand(
@@ -2034,7 +2086,8 @@ fn profile_v2_for_subcommand<'a>(
     };
 
     match subcommand {
-        Subcommand::Agents(_)
+        Subcommand::Account(_)
+        | Subcommand::Agents(_)
         | Subcommand::Exec(_)
         | Subcommand::Review(_)
         | Subcommand::Resume(_)
@@ -2424,6 +2477,7 @@ fn unsupported_subcommand_name_for_strict_config(
 ) -> Option<&'static str> {
     match subcommand {
         None
+        | Some(Subcommand::Account(_))
         | Some(Subcommand::Agents(_))
         | Some(Subcommand::Exec(_))
         | Some(Subcommand::Review(_))
@@ -2447,6 +2501,7 @@ fn unsupported_subcommand_name_for_strict_config(
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         Some(Subcommand::App(_)) => Some("app"),
         Some(Subcommand::Login(_)) => Some("login"),
+        Some(Subcommand::Accounts(_)) => Some("accounts"),
         Some(Subcommand::GitCredential(_)) => Some("git-credential"),
         Some(Subcommand::Logout(_)) => Some("logout"),
         Some(Subcommand::Completion(_)) => Some("completion"),
@@ -2548,6 +2603,7 @@ async fn run_interactive_tui(
     remote: Option<String>,
     remote_auth_token_env: Option<String>,
     arg0_paths: Arg0DispatchPaths,
+    account: Option<String>,
 ) -> std::io::Result<AppExitInfo> {
     if interactive.no_daemon && remote.is_some() {
         return Ok(AppExitInfo::fatal(
@@ -2592,6 +2648,51 @@ async fn run_interactive_tui(
             return Ok(AppExitInfo::fatal("stdout is not a terminal"));
         }
     }
+    if interactive.resume_picker
+        && remote_endpoint.is_none()
+        && let Some(result) = std::env::var_os(account_routing::PICKER_RESULT_ENV)
+    {
+        interactive.resume_picker_result = Some(result.into());
+        interactive.no_daemon = true;
+        interactive.prompt = None;
+        interactive.images.clear();
+        let exit = codex_tui::run_main(
+            interactive,
+            arg0_paths,
+            codex_config::LoaderOverrides::default(),
+            None,
+        )
+        .await?;
+        return Ok(exit);
+    }
+    let _account_lease = if remote_endpoint.is_none()
+        && !interactive.agents_overview
+        && !interactive.fork_picker
+        && !interactive.fork_last
+        && interactive.fork_session_id.is_none()
+        && !interactive.oss
+        && codex_login::read_openai_api_key_from_env().is_none()
+        && codex_login::read_codex_access_token_from_env().is_none()
+        && !codex_login::is_workload_identity_selected()
+    {
+        match account_routing::prepare(&mut interactive, account.as_deref()).await {
+            Ok(account_routing::Prepared::Selected(lease)) => Some(lease),
+            Ok(account_routing::Prepared::Default) => None,
+            Ok(account_routing::Prepared::PickerClosed) => {
+                return Ok(AppExitInfo::user_requested(None));
+            }
+            Ok(account_routing::Prepared::Cancel) => {
+                return Ok(AppExitInfo::fatal("No Codex account selected."));
+            }
+            Err(error) => return Ok(AppExitInfo::fatal(format!("{error:#}"))),
+        }
+    } else if account.is_some() {
+        return Ok(AppExitInfo::fatal(
+            "A named account requires local interactive ChatGPT authentication.",
+        ));
+    } else {
+        None
+    };
     let start_tui = || {
         codex_tui::run_main(
             interactive.clone(),
@@ -2827,6 +2928,7 @@ mod tests {
             /*remote*/ None,
             /*remote_auth_token_env*/ None,
             Arg0DispatchPaths::default(),
+            /*account*/ None,
         );
         let size = std::mem::size_of_val(&future);
 

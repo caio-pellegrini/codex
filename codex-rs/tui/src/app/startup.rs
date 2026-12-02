@@ -46,6 +46,11 @@ fn spawn_startup_thread_start(
             if let Some(worktree) = worktree.as_ref() {
                 worktree.bind(started.session.thread_id)?;
             }
+            if let Err(error) =
+                codex_login::account_routing::record_thread_account(started.session.thread_id)
+            {
+                tracing::warn!(%error, "Could not record the account for the new thread");
+            }
             Ok(started)
         });
         app_event_tx.send(AppEvent::StartupThreadStarted { backend_id, result });
@@ -798,7 +803,14 @@ impl App {
                     )
                     .await;
                     match startup_try!(resumed) {
-                        SessionStartOutcome::Started(started) => Some(*started),
+                        SessionStartOutcome::Started(started) => {
+                            if let Err(error) = codex_login::account_routing::record_thread_account(
+                                started.session.thread_id,
+                            ) {
+                                tracing::warn!(%error, "Could not record the account for the resumed thread");
+                            }
+                            Some(*started)
+                        }
                         SessionStartOutcome::CommandCenter => None,
                         SessionStartOutcome::Exit => {
                             return Ok(

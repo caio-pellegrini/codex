@@ -22,6 +22,7 @@ use codex_protocol::config_types::ApprovalsReviewer;
 use codex_protocol::config_types::ServiceTier;
 use codex_protocol::models::PermissionProfile;
 use codex_utils_sandbox_summary::summarize_permission_profile;
+use ratatui::text::Span;
 
 /// Items shown in the terminal title when the user has not configured a
 /// custom selection. Unnamed threads omit the name until one is available.
@@ -198,12 +199,19 @@ impl ChatWidget {
             }
         }
 
-        let line = status_line_from_segments(
+        let mut line = status_line_from_segments(
             segments,
             self.local_settings.tui.status_line_use_colors,
             self.thread_id,
             self.status_line_pull_request_url(),
         );
+        if let Some(alias) = codex_login::account_routing::active_account_alias() {
+            let native = line.get_or_insert_with(Default::default);
+            if !native.line.spans.is_empty() {
+                native.push_span(Span::raw(" · "), None);
+            }
+            native.push_span(Span::raw(format!("account {alias}")), None);
+        }
         self.set_status_line(line.map(Into::into));
     }
 

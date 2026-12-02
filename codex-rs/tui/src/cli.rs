@@ -26,6 +26,10 @@ pub struct Cli {
     #[clap(skip)]
     pub resume_picker: bool,
 
+    /// Show the native picker and return the selected session without opening it.
+    #[clap(skip)]
+    pub resume_picker_result: Option<std::path::PathBuf>,
+
     #[clap(skip)]
     pub resume_last: bool,
 

@@ -500,6 +500,18 @@ pub struct AppExitInfo {
 }
 
 impl AppExitInfo {
+    pub fn user_requested(thread_id: Option<ThreadId>) -> Self {
+        Self {
+            token_usage: TokenUsage::default(),
+            thread_id,
+            resume_hint: None,
+            disconnect_info: None,
+            archive_warnings: Vec::new(),
+            update_action: None,
+            exit_reason: ExitReason::UserRequested,
+        }
+    }
+
     pub fn fatal(message: impl Into<String>) -> Self {
         Self {
             token_usage: TokenUsage::default(),

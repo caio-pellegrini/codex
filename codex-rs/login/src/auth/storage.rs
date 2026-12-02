@@ -165,7 +165,7 @@ impl From<AgentIdentityJwtClaims> for AgentIdentityAuthRecord {
 }
 
 pub(super) fn get_auth_file(codex_home: &Path) -> PathBuf {
-    codex_home.join("auth.json")
+    crate::account_routing::auth_home(codex_home).join("auth.json")
 }
 
 pub(super) fn delete_file_if_exists(codex_home: &Path) -> std::io::Result<bool> {
@@ -702,6 +702,18 @@ pub(super) fn create_auth_storage(
     mode: AuthCredentialsStoreMode,
     keyring_backend_kind: AuthKeyringBackendKind,
 ) -> Arc<dyn AuthStorageBackend> {
+    let auth_home = crate::account_routing::auth_home(&codex_home);
+    let (codex_home, mode) = if auth_home != codex_home {
+        // Never fall back to the default account or a global keyring for a routed process.
+        let mode = if mode == AuthCredentialsStoreMode::File {
+            mode
+        } else {
+            AuthCredentialsStoreMode::Ephemeral
+        };
+        (auth_home, mode)
+    } else {
+        (codex_home, mode)
+    };
     let keyring_store: Arc<dyn KeyringStore> = Arc::new(DefaultKeyringStore);
     create_auth_storage_with_store(codex_home, mode, keyring_store, keyring_backend_kind)
 }

@@ -1215,7 +1215,7 @@ async fn run_ratatui_app(
         use crate::update_prompt::UpdatePromptOutcome;
 
         let skip_update_prompt = cli.prompt.as_ref().is_some_and(|prompt| !prompt.is_empty());
-        if !skip_update_prompt {
+        if cli.resume_picker_result.is_none() && !skip_update_prompt {
             startup_draft.flush_pending_events(&mut tui).await?;
             match update_prompt::run_update_prompt_if_needed(&mut tui, &initial_config).await? {
                 UpdatePromptOutcome::Continue => {}
@@ -1330,31 +1330,36 @@ async fn run_ratatui_app(
     #[cfg(target_os = "windows")]
     let mut trust_decision_was_made = false;
     let mut startup_model_provider = initial_config.model_provider_id.clone();
-    let Some(active_app_server) = app_server.as_mut() else {
-        unreachable!("app server should exist when auth is required");
-    };
-    let login_status = startup_draft
-        .run_until(&mut tui, get_login_status(active_app_server))
-        .await;
-    let (login_status, mut startup_account) = match login_status {
-        Ok(Ok((login_status, account))) => (login_status, Some(account)),
-        Ok(Err(err)) => {
-            shutdown_startup_session(app_server.take(), &mut terminal_restore_guard).await;
-            return Err(err);
-        }
-        Err(err) => {
-            shutdown_startup_session(app_server.take(), &mut terminal_restore_guard).await;
-            return Err(err.into());
+    let (login_status, mut startup_account) = if cli.resume_picker_result.is_some() {
+        (LoginStatus::NotAuthenticated, None)
+    } else {
+        let Some(active_app_server) = app_server.as_mut() else {
+            unreachable!("app server should exist when auth is required");
+        };
+        let login_status = startup_draft
+            .run_until(&mut tui, get_login_status(active_app_server))
+            .await;
+        match login_status {
+            Ok(Ok((login_status, account))) => (login_status, Some(account)),
+            Ok(Err(err)) => {
+                shutdown_startup_session(app_server.take(), &mut terminal_restore_guard).await;
+                return Err(err);
+            }
+            Err(err) => {
+                shutdown_startup_session(app_server.take(), &mut terminal_restore_guard).await;
+                return Err(err.into());
+            }
         }
     };
     let requires_openai_auth = startup_account
         .as_ref()
         .is_some_and(|account| account.requires_openai_auth);
-    let should_show_onboarding = should_show_onboarding(
-        login_status,
-        requires_openai_auth,
-        should_show_trust_screen_flag,
-    );
+    let should_show_onboarding = cli.resume_picker_result.is_none()
+        && should_show_onboarding(
+            login_status,
+            requires_openai_auth,
+            should_show_trust_screen_flag,
+        );
 
     let mut config = if should_show_onboarding {
         if let Err(err) = startup_draft.flush_pending_events(&mut tui).await {
@@ -1783,6 +1788,21 @@ async fn run_ratatui_app(
     } else {
         resume_picker::SessionSelection::StartFresh
     };
+
+    if let Some(result_path) = &cli.resume_picker_result {
+        shutdown_startup_session(app_server.take(), &mut terminal_restore_guard).await;
+        let selection = match session_selection {
+            resume_picker::SessionSelection::Resume(target) => Some(target.thread_id.to_string()),
+            resume_picker::SessionSelection::StartFresh => Some("new".to_string()),
+            _ => None,
+        };
+        if let Some(selection) = selection {
+            use std::io::Write;
+            let mut result = std::fs::OpenOptions::new().append(true).open(result_path)?;
+            writeln!(result, "{selection}")?;
+        }
+        return Ok(AppExitInfo::user_requested(None));
+    }
 
     if let Err(err) = startup_draft.update_session_selection(&mut tui, &session_selection) {
         shutdown_startup_session(app_server.take(), &mut terminal_restore_guard).await;
