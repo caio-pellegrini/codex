@@ -1258,8 +1258,18 @@ impl AccountRequestProcessor {
                 Self::detailed_rate_limit_reset_credits(&client).await
             }
         },);
-        let response = response
-            .map_err(|err| internal_error(format!("failed to fetch codex rate limits: {err}")))?;
+        let response = response.map_err(|err| {
+            if codex_login::account_routing::is_active()
+                && err
+                    .downcast_ref::<codex_backend_client::RequestError>()
+                    .is_some_and(codex_backend_client::RequestError::is_unauthorized)
+            {
+                let mut error = internal_error("The usage service rejected the credential.");
+                error.data = Some(serde_json::json!({"quotaCredentialRejected": true}));
+                return error;
+            }
+            internal_error(format!("failed to fetch codex rate limits: {err}"))
+        })?;
         if response.rate_limits.is_empty() {
             return Err(internal_error(
                 "failed to fetch codex rate limits: no snapshots returned",

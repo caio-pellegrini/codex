@@ -39,7 +39,7 @@ enum Action {
         #[arg(long)]
         device_auth: bool,
     },
-    /// List the local account aliases and sign-in status.
+    /// Check current usage and authentication status for all saved accounts.
     List,
     /// Sign out of a named account.
     Logout { alias: String },
@@ -82,16 +82,33 @@ pub(crate) async fn accounts(command: AccountsCommand) -> Result<()> {
                 Err(error) => return Err(error.into()),
             };
             let mut aliases = entries
-                .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+                .filter_map(|entry| {
+                    let entry = entry.ok()?;
+                    entry.file_type().ok()?.is_dir().then_some(())?;
+                    entry.file_name().into_string().ok()
+                })
                 .collect::<Vec<_>>();
             aliases.sort();
-            for alias in aliases {
-                let status = if identity(&home, &alias).is_some() {
-                    "signed in"
-                } else {
-                    "sign-in required"
-                };
-                println!("{alias}\t{status}");
+            if aliases.is_empty() {
+                println!("No named Codex accounts. Use `codex accounts login <name>`.");
+                return Ok(());
+            }
+            let cwd = std::env::current_dir()?;
+            let accounts = futures::future::join_all(
+                aliases.into_iter().map(|alias| probe(&home, &cwd, alias)),
+            )
+            .await;
+            let width = accounts
+                .iter()
+                .map(|account| account.alias.len())
+                .max()
+                .unwrap_or(0);
+            for account in accounts {
+                println!(
+                    "{:<width$}  {}",
+                    account.alias,
+                    status_label(&account.status)
+                );
             }
             return Ok(());
         }
@@ -277,6 +294,7 @@ enum Availability {
     Ready(i32),
     Exhausted(Vec<i64>),
     Login,
+    UsageAuthorizationRejected,
     Unknown,
 }
 
@@ -392,10 +410,13 @@ async fn probe_quota(
 
     let usage = match usage? {
         Ok(usage) => usage,
-        Err(error) if error.downcast_ref::<AuthenticationRequired>().is_some() => {
-            return Ok(Availability::Login);
-        }
-        Err(error) => return Err(error),
+        Err(error) => match error.downcast::<QuotaAuthError>() {
+            Ok(QuotaAuthError::SignInRequired) => return Ok(Availability::Login),
+            Ok(QuotaAuthError::CredentialRejected) => {
+                return Ok(Availability::UsageAuthorizationRejected);
+            }
+            Err(error) => return Err(error),
+        },
     };
     ensure!(
         usage
@@ -760,6 +781,9 @@ fn status_label(status: &Availability) -> String {
             }
         }
         Availability::Login => "signed out or needs a new login".to_string(),
+        Availability::UsageAuthorizationRejected => {
+            "usage unavailable (server rejected the credential)".to_string()
+        }
         Availability::Unknown => "usage unavailable".to_string(),
     }
 }
@@ -807,15 +831,21 @@ fn executable(home: &Path, alias: Option<&str>) -> Result<Command> {
 }
 
 #[derive(Debug)]
-struct AuthenticationRequired;
+enum QuotaAuthError {
+    SignInRequired,
+    CredentialRejected,
+}
 
-impl std::fmt::Display for AuthenticationRequired {
+impl std::fmt::Display for QuotaAuthError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("ChatGPT authentication required")
+        formatter.write_str(match self {
+            Self::SignInRequired => "ChatGPT authentication required",
+            Self::CredentialRejected => "The usage service rejected the credential",
+        })
     }
 }
 
-impl std::error::Error for AuthenticationRequired {}
+impl std::error::Error for QuotaAuthError {}
 
 struct Rpc {
     child: Child,
@@ -882,16 +912,24 @@ impl Rpc {
                 );
                 let message: Value = serde_json::from_str(&line)?;
                 if message.get("id").and_then(Value::as_u64) == Some(id) {
-                    if method == "account/rateLimits/read"
-                        && message
+                    if method == "account/rateLimits/read" {
+                        if message
+                            .pointer("/error/data/quotaCredentialRejected")
+                            .and_then(Value::as_bool)
+                            == Some(true)
+                        {
+                            return Err(QuotaAuthError::CredentialRejected.into());
+                        }
+                        if message
                             .pointer("/error/message")
                             .and_then(Value::as_str)
                             .is_some_and(|message| {
                                 message.starts_with("codex account authentication required")
                                     || message.starts_with("chatgpt authentication required")
                             })
-                    {
-                        return Err(AuthenticationRequired.into());
+                        {
+                            return Err(QuotaAuthError::SignInRequired.into());
+                        }
                     }
                     let result = message
                         .get("result")

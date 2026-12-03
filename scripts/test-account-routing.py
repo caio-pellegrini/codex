@@ -239,9 +239,31 @@ def smoke(binary, root, server):
         directory.mkdir(parents=True)
         (directory / "auth.json").write_text(json.dumps(synthetic_auth(alias)))
 
-    result = subprocess.run([binary, "accounts", "list"], cwd=cwd, env=env,
-                            text=True, capture_output=True, timeout=15, check=True)
-    assert result.stdout.splitlines() == ["alpha\tsigned in", "beta\tsigned in"]
+    def list_accounts():
+        result = subprocess.run([binary, "accounts", "list"], cwd=cwd, env=env,
+                                text=True, capture_output=True, timeout=15, check=True)
+        return dict(line.split(maxsplit=1) for line in result.stdout.splitlines())
+
+    profiles = home / "account-routing" / "profiles"
+    (profiles / "gamma").mkdir()
+    (profiles / "delta").mkdir()
+    (profiles / "delta" / "auth.json").write_text(json.dumps(synthetic_auth("delta")))
+    (profiles / "epsilon").mkdir()
+    (profiles / "epsilon" / "auth.json").write_text(json.dumps(synthetic_auth("epsilon")))
+    server.limits["beta"] = (10, 100)
+    server.unauthorized.add("delta")
+    before = (profiles / "delta" / "auth.json").read_bytes()
+    statuses = list_accounts()
+    assert statuses["alpha"] == "40% available in its tightest window", statuses
+    assert statuses["beta"].startswith("at its usage limit"), statuses
+    assert statuses["delta"] == "usage unavailable (server rejected the credential)", statuses
+    assert statuses["epsilon"] == "usage unavailable", statuses
+    assert statuses["gamma"] == "signed out or needs a new login", statuses
+    assert (profiles / "delta" / "auth.json").read_bytes() == before
+    server.limits["beta"] = (10, 90)
+    server.unauthorized.clear()
+    print("PASS account list reports live quota, rejected credentials, unavailable usage and missing sign-in", flush=True)
+
     config.write_text(settings + '\n[account_routing]\naccounts = ["alpha", "beta"]\n'
                       '[account_routing.folders]\n' + json.dumps(str(nested)) + ' = ["beta"]\n')
 
@@ -365,7 +387,7 @@ def smoke(binary, root, server):
     server.unauthorized.add("beta")
     with launch(binary, env, cwd, "resume", existing) as terminal:
         terminal.expect("Number or Enter to cancel:")
-        assert b"beta | usage unavailable" in terminal.output, terminal.output
+        assert b"beta | usage unavailable (server rejected the credential)" in terminal.output, terminal.output
         assert b"needs a new login" not in terminal.output
     assert beta_auth.read_bytes() == beta_before
     server.unauthorized.clear()
