@@ -1,14 +1,27 @@
-# Configurar o Codex no notebook
+# Instalar e usar o Codex CLI deste fork
 
-Este guia instala a versão modificada do Codex CLI e registra as contas em uma única configuração de usuário. O fluxo de build foi validado em Linux x86-64. Use Git, GitHub CLI autenticado, Docker, Python 3.11 ou superior e `bwrap` disponível no `PATH`. Em outro sistema ou arquitetura, adapte o build e verifique o candidato nessa plataforma antes de ativá-lo.
+Este fork é baseado no Codex CLI 0.172.0.
 
-## Compilar e preparar o candidato
+## O que muda em relação ao Codex oficial
 
-Use um clone deste fork com a tag `caio-v0.172.0`. Execute os comandos a partir da raiz do clone e reaproveite as variáveis nos blocos seguintes.
+| Comando | Comportamento neste fork |
+| --- | --- |
+| `codex resume` | Mostra no seletor visual as sessões locais de todas as contas que usam o mesmo `CODEX_HOME`. Use `--all` para incluir outros diretórios. |
+| `codex resume --last` | Retoma a sessão local mais recente da pasta, inclusive se ela foi criada com outra conta. |
+| `codex resume <id>` | Abre a conversa pelo ID. Com a seleção de contas habilitada, tenta usar a conta associada à sessão e pede que você escolha outra se ela estiver indisponível. A mesma regra vale para a retomada pelo seletor visual ou por `--last`. |
+| `codex` | Com a seleção habilitada, inicia a sessão na conta disponível com a maior porcentagem livre na janela de uso mais restritiva. Em caso de empate, prefere a conta com menos sessões abertas. |
+| `codex account pessoal` | Inicia uma sessão interativa com a conta indicada. O apelido precisa estar habilitado para a pasta. |
+
+O apelido aparece na barra de status e a conta fica vinculada à sessão enquanto ela está em uso. A seleção de contas é opcional. Sem `[account_routing]`, o CLI usa o login padrão e o seletor continua mostrando o histórico local de todas as contas.
+
+## Instalação no Linux x86-64
+
+Você vai precisar de Git, Docker, GitHub CLI autenticado, Python 3.11 ou superior e `bwrap` no `PATH`. Execute os blocos no mesmo terminal Bash e pare se um comando falhar.
 
 ```bash
 version=0.172.0
-git switch --detach "caio-v$version"
+git clone --branch "caio-v$version" https://github.com/caio-pellegrini/codex.git codex-caio
+cd codex-caio
 src="$PWD"
 setup_dir="$(mktemp -d)"
 mkdir -p "$setup_dir/build"
@@ -48,39 +61,9 @@ fi
 python3 "$src/scripts/test-account-routing.py" "$package/bin/codex"
 ```
 
-O teste usa um `CODEX_HOME` temporário e um serviço simulado. Ele cobre a seleção automática, a seleção explícita, o seletor visual de sessões, a retomada com o mesmo ID e a exibição do apelido. Se uma versão candidata já estiver instalada no caminho calculado, valide aquele executável ou prepare outro diretório antes de substituí-lo.
+A última linha testa o binário em um diretório temporário, com contas fictícias.
 
-## Conectar as contas
-
-1. Descubra o `CODEX_HOME` que o Codex normalmente usa no notebook. Quando a variável estiver vazia, o diretório padrão é `~/.codex`. Crie o diretório se for uma primeira instalação. Preserve o `auth.json` padrão, as skills, os arquivos `AGENTS.md` e os dados de sessão existentes. O roteamento usa credenciais em arquivo, que é o padrão. Se houver uma exigência de armazenamento gerenciado, confira a compatibilidade antes de habilitar a função.
-2. Confirme com o responsável pela instalação o e-mail, o alias e o workspace esperado de cada perfil. Apelidos aceitam letras minúsculas ASCII, dígitos e hífens. Um apelido novo identifica um login neste computador. As assinaturas e os workspaces já existem no ChatGPT.
-3. Com o executável candidato, abra um login por vez. Use o navegador no mesmo computador. Se o titular da conta precisar de outro navegador, envie a URL exata que o CLI imprimiu para aquela tentativa. Para autenticar por código, use `--device-auth` e siga o endereço e o código exibidos pelo próprio CLI.
-4. Depois de cada autorização, confira o e-mail e o workspace daquele perfil local. O agente pode comparar os metadados da conta em memória e reportar somente se correspondem. Para o mesmo e-mail em dois workspaces, confira que as identidades de workspace são distintas. Se a conta estiver errada, refaça o login antes de habilitar o perfil.
-5. Faça backup privado do `config.toml` existente e acrescente os apelidos verificados à lista que já existir. Preserve os demais campos. Os perfis mantêm autenticação separada, enquanto configuração, skills e histórico usam o mesmo diretório nesta máquina.
-
-```bash
-codex_home_dir="${CODEX_HOME:-$HOME/.codex}"
-mkdir -p -m 700 "$codex_home_dir"
-CODEX_HOME="$codex_home_dir" "$package/bin/codex" accounts login consultoria
-CODEX_HOME="$codex_home_dir" "$package/bin/codex" accounts login pessoal --device-auth
-CODEX_HOME="$codex_home_dir" "$package/bin/codex" accounts list
-```
-
-Exemplo da seção a acrescentar no `config.toml` compartilhado. Preencha com os apelidos cadastrados no notebook. O bloco por pasta é opcional e substitui a lista geral naquele caminho.
-
-```toml
-[account_routing]
-accounts = ["consultoria", "pessoal"]
-
-[account_routing.folders]
-"~/projetos/consultoria" = ["consultoria"]
-```
-
-Para reproduzir instruções e preferências da outra máquina, use os arquivos indicados pelo responsável pela instalação e ajuste os caminhos locais de projetos e ferramentas. Refaça as autorizações do ChatGPT e dos conectores no notebook. O histórico das conversas já gravado em outra máquina é local a ela. O comando de retomada funciona no notebook para sessões existentes no histórico local e na pasta indicada pelo comando.
-
-## Ativar, verificar e voltar atrás
-
-Confirme que `~/.local/bin` está no `PATH`. Registre o caminho do executável anterior e guarde o backup do TOML. Se `~/.local/bin/codex` já for um arquivo regular, preserve essa instalação antes de escolher como ativar o candidato. Para um link simbólico existente ou um caminho ainda vazio, a troca abaixo é atômica e vale para as próximas execuções.
+Para usar o fork com o comando `codex`, coloque `~/.local/bin` antes da instalação anterior no `PATH`. Guarde o destino do link atual, se houver, para poder voltar à versão anterior.
 
 ```bash
 type -a codex || true
@@ -99,12 +82,31 @@ else
   hash -r
   command -v codex
   codex --version
-  codex accounts list
 fi
 ```
 
-Em um terminal novo, execute `codex` para verificar a seleção automática e o apelido no rodapé. Execute `codex account <apelido>` para verificar uma escolha explícita. Em uma pasta com histórico local, rode `codex resume` para ver o seletor visual ou use `codex resume <id>` para abrir diretamente. Se a conta vinculada estiver indisponível, a escolha de outra conta acontece depois da seleção da conversa.
+Para voltar à instalação anterior, restaure o link que você guardou. Se você criou o link do zero, remova-o para voltar ao executável anterior no `PATH`.
 
-Para voltar atrás, restaure o destino do link que você registrou e o backup do TOML. Se a instalação anterior era resolvida em outro diretório do `PATH`, retire o novo link. Abra outro terminal para verificar o executável ativo. Os perfis cadastrados continuam disponíveis para uma nova ativação.
+## Conectar e habilitar contas
 
-Abra o agente neste repositório e peça **“Leia o AGENTS.md e configure o Codex deste notebook. Vou autorizar no navegador as contas que eu indicar.”**
+Abra um login por vez e escolha o e-mail e o workspace desejados. Os apelidos aceitam até 48 caracteres, usando letras minúsculas de `a` a `z`, dígitos e hífens. Use `--device-auth` para entrar com um código.
+
+```bash
+codex accounts login consultoria
+codex accounts login pessoal --device-auth
+codex accounts list
+```
+
+Em `${CODEX_HOME:-$HOME/.codex}/config.toml`, acrescente os apelidos ao bloco `[account_routing]`. O recurso usa credenciais em arquivo, configuradas por `cli_auth_credentials_store = "file"` no nível raiz do TOML. Esse já é o padrão.
+
+```toml
+[account_routing]
+accounts = ["consultoria", "pessoal"]
+
+[account_routing.folders]
+"~/projetos/consultoria" = ["consultoria"]
+```
+
+O bloco por pasta é opcional. A regra da pasta mais específica substitui a lista geral. Use caminhos absolutos ou iniciados por `~/`. Configuração, skills e histórico ficam no mesmo `CODEX_HOME`. Os logins ficam separados em `account-routing/profiles/` dentro dele.
+
+Para renovar um login, feche as sessões que usam esse apelido e repita `codex accounts login pessoal`. Para desconectar o perfil, use `codex accounts logout pessoal` e retire o apelido das listas no TOML. Os comandos `codex login` e `codex logout` continuam gerenciando o login padrão.
