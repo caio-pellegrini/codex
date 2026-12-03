@@ -97,6 +97,8 @@ codex accounts login pessoal --device-auth
 codex accounts list
 ```
 
+A lista consulta todos os perfis salvos e mostra a cota disponível, o limite atingido ou a necessidade de login. Se o servidor recusar a credencial ao consultar a cota, a lista informa essa recusa. Outras falhas de consulta aparecem como `usage unavailable`.
+
 Em `${CODEX_HOME:-$HOME/.codex}/config.toml`, acrescente os apelidos ao bloco `[account_routing]`. O recurso usa credenciais em arquivo, configuradas por `cli_auth_credentials_store = "file"` no nível raiz do TOML. Esse já é o padrão.
 
 ```toml
