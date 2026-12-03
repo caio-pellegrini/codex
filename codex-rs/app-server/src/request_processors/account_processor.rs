@@ -13,6 +13,7 @@ use codex_app_server_protocol::DesktopOnboardingEntrypoint;
 use codex_app_server_protocol::GetAccountRateLimitsParams;
 use codex_core::McpRefreshReason;
 use codex_login::LoginOnboardingEntrypoint;
+use codex_login::auth::RefreshTokenFailedReason;
 use codex_login::login_with_bedrock_access_keys;
 use codex_mcp::ema_auth_scope;
 use codex_model_provider::is_supported_amazon_bedrock_region;
@@ -1215,6 +1216,24 @@ impl AccountRequestProcessor {
         };
 
         if !auth.uses_codex_backend() {
+            return Err(invalid_request(
+                "chatgpt authentication required to read rate limits",
+            ));
+        }
+
+        if codex_login::account_routing::is_active()
+            && self
+                .auth_manager
+                .refresh_failure_for_auth(&auth)
+                .is_some_and(|failure| {
+                    matches!(
+                        failure.reason,
+                        RefreshTokenFailedReason::Expired
+                            | RefreshTokenFailedReason::Exhausted
+                            | RefreshTokenFailedReason::Revoked
+                    )
+                })
+        {
             return Err(invalid_request(
                 "chatgpt authentication required to read rate limits",
             ));

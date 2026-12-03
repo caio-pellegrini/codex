@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail, ensure};
 use codex_app_server_protocol::GetAccountRateLimitsResponse;
 use codex_config::config_toml::AccountRoutingToml;
 use codex_login::account_routing::{
-    AccountIdentity, ThreadAccount, activate, profile_home, thread_account,
+    AccountIdentity, ThreadAccount, activate, lock_refresh, profile_home, thread_account,
 };
 use codex_login::{AuthCredentialsStoreMode, AuthKeyringBackendKind, load_auth_dot_json};
 use codex_protocol::ThreadId;
@@ -219,7 +219,8 @@ async fn target(home: &Path, cwd: &Path, cli: &TuiCli) -> Result<Target> {
     if !cli.resume_last && cli.resume_session_id.is_none() {
         return Ok(Target::Fresh);
     }
-    let mut rpc = Rpc::start(home, None, cwd).await?;
+    let mut rpc = Rpc::spawn(home, None, cwd)?;
+    rpc.initialize().await?;
     if let Some(id) = &cli.resume_session_id
         && ThreadId::from_string(id).is_ok()
     {
@@ -344,41 +345,11 @@ fn identity(home: &Path, alias: &str) -> Option<AccountIdentity> {
 
 async fn probe(home: &Path, cwd: &Path, alias: String) -> Account {
     let prior = identity(home, &alias);
-    let status = if prior.is_none() {
-        Availability::Login
-    } else {
-        match tokio::time::timeout(REQUEST_TIMEOUT, async {
-            let login_lock = account_lock(home, &alias)?;
-            login_lock.try_lock_shared()?;
-            let mut rpc = Rpc::start(home, Some(&alias), cwd).await?;
-            let usage: GetAccountRateLimitsResponse = match rpc
-                .request(
-                    "account/rateLimits/read",
-                    json!({"excludeResetCreditDetails":true}),
-                )
-                .await
-            {
-                Ok(usage) => usage,
-                Err(error) if error.downcast_ref::<AuthenticationRequired>().is_some() => {
-                    return Ok(Availability::Login);
-                }
-                Err(error) => return Err(error),
-            };
-            ensure!(
-                usage.account_id.as_ref().is_none_or(|account| {
-                    prior
-                        .as_ref()
-                        .is_some_and(|identity| &identity.workspace == account)
-                }),
-                "Quota response belongs to a different account"
-            );
-            Ok(quota_availability(&usage))
-        })
-        .await
-        {
-            Ok(Ok(status)) => status,
-            _ => Availability::Unknown,
-        }
+    let status = match prior.as_ref() {
+        Some(identity) => probe_quota(home, cwd, &alias, identity)
+            .await
+            .unwrap_or(Availability::Unknown),
+        None => Availability::Login,
     };
     let current = identity(home, &alias);
     let status = if prior != current {
@@ -391,6 +362,49 @@ async fn probe(home: &Path, cwd: &Path, alias: String) -> Account {
         identity: current,
         status,
     }
+}
+
+async fn probe_quota(
+    home: &Path,
+    cwd: &Path,
+    alias: &str,
+    identity: &AccountIdentity,
+) -> Result<Availability> {
+    let login_lock = account_lock(home, alias)?;
+    login_lock.try_lock_shared()?;
+    let profile = profile_home(home, alias)?;
+    let mut rpc = Rpc::spawn(home, Some(alias), cwd)?;
+    let usage = tokio::time::timeout(REQUEST_TIMEOUT, async {
+        rpc.initialize().await?;
+        rpc.request::<GetAccountRateLimitsResponse>(
+            "account/rateLimits/read",
+            json!({"excludeResetCreditDetails":true}),
+        )
+        .await
+    })
+    .await;
+
+    // Retain the helper and its pipes after the usage deadline. Wait for any
+    // started exchange to save its credentials, then prevent a new exchange
+    // from starting while the helper is being shut down.
+    let _refresh_lock = lock_refresh(profile).await?;
+    rpc.child.kill().await?;
+
+    let usage = match usage? {
+        Ok(usage) => usage,
+        Err(error) if error.downcast_ref::<AuthenticationRequired>().is_some() => {
+            return Ok(Availability::Login);
+        }
+        Err(error) => return Err(error),
+    };
+    ensure!(
+        usage
+            .account_id
+            .as_ref()
+            .is_none_or(|account| account == &identity.workspace),
+        "Quota response belongs to a different account"
+    );
+    Ok(quota_availability(&usage))
 }
 
 pub(crate) enum Prepared {
@@ -804,14 +818,14 @@ impl std::fmt::Display for AuthenticationRequired {
 impl std::error::Error for AuthenticationRequired {}
 
 struct Rpc {
-    _child: Child,
+    child: Child,
     input: ChildStdin,
     output: BufReader<ChildStdout>,
     id: u64,
 }
 
 impl Rpc {
-    async fn start(home: &Path, alias: Option<&str>, cwd: &Path) -> Result<Self> {
+    fn spawn(home: &Path, alias: Option<&str>, cwd: &Path) -> Result<Self> {
         let mut child = executable(home, alias)?
             .args(["app-server", "--listen", "stdio://"])
             .current_dir(cwd)
@@ -827,20 +841,22 @@ impl Rpc {
                 .take()
                 .context("App Server stdout unavailable")?,
         );
-        let mut rpc = Self {
-            _child: child,
+        Ok(Self {
+            child,
             input,
             output,
             id: 0,
-        };
-        let _: Value = rpc
+        })
+    }
+
+    async fn initialize(&mut self) -> Result<()> {
+        let _: Value = self
             .request(
                 "initialize",
                 json!({"clientInfo":{"name":"codex-account-routing","version":"1"}}),
             )
             .await?;
-        rpc.send(json!({"method":"initialized"})).await?;
-        Ok(rpc)
+        self.send(json!({"method":"initialized"})).await
     }
 
     async fn send(&mut self, value: Value) -> Result<()> {
@@ -873,7 +889,6 @@ impl Rpc {
                             .is_some_and(|message| {
                                 message.starts_with("codex account authentication required")
                                     || message.starts_with("chatgpt authentication required")
-                                    || message.contains("401 Unauthorized")
                             })
                     {
                         return Err(AuthenticationRequired.into());
