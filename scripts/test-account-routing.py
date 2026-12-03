@@ -30,6 +30,11 @@ class QuotaServer(http.server.ThreadingHTTPServer):
         self.failed = set()
         self.unauthorized = set()
         self.calls = []
+        self.refresh_calls = []
+        self.refresh_received = threading.Event()
+        self.refresh_release = threading.Event()
+        self.refresh_delay = 0
+        self.refresh_rejected = False
         super().__init__(("127.0.0.1", 0), Handler)
 
 
@@ -70,8 +75,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.reply(404, {})
 
     def do_POST(self):
-        self.rfile.read(int(self.headers.get("Content-Length", 0)))
-        self.reply(200 if self.path == "/test/revoke" else 404, {})
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        if self.path != "/test/token":
+            return self.reply(200 if self.path == "/test/revoke" else 404, {})
+
+        token = json.loads(body)["refresh_token"]
+        self.server.refresh_calls.append(token)
+        self.server.refresh_received.set()
+        if self.server.refresh_rejected:
+            return self.reply(401, {"error": {"code": "refresh_token_invalidated"}})
+        if token != "fake-refresh-alpha" or len(self.server.refresh_calls) != 1:
+            return self.reply(401, {"error": {"code": "refresh_token_reused"}})
+        self.server.refresh_release.wait(timeout=8)
+        time.sleep(self.server.refresh_delay)
+        return self.reply(200, {
+            "access_token": synthetic_auth("alpha")["tokens"]["access_token"],
+            "refresh_token": "fake-refresh-rotated",
+        })
 
     @staticmethod
     def window(percent, seconds):
@@ -91,12 +111,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
-def synthetic_auth(alias):
+def synthetic_auth(alias, expires_in=86400):
     payload = {"https://api.openai.com/auth": {
         "chatgpt_user_id": f"fake-user-{alias}",
         "chatgpt_account_id": f"fake-workspace-{alias}",
         "chatgpt_plan_type": "plus",
-    }, "email": f"{alias}@example.invalid", "exp": int(time.time()) + 86400}
+    }, "email": f"{alias}@example.invalid", "exp": int(time.time()) + expires_in}
     encoded = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
     return {
         "auth_mode": "chatgpt",
@@ -196,7 +216,8 @@ def smoke(binary, root, server):
     env.update(CODEX_HOME=str(home), TERM="xterm-256color", XDG_CONFIG_HOME=str(root / "xdg-config"),
                XDG_DATA_HOME=str(root / "xdg-data"), XDG_CACHE_HOME=str(root / "xdg-cache"),
                HTTP_PROXY="http://127.0.0.1:9", HTTPS_PROXY="http://127.0.0.1:9", NO_PROXY="127.0.0.1",
-               CODEX_REVOKE_TOKEN_URL_OVERRIDE=f"http://127.0.0.1:{server.server_port}/test/revoke")
+               CODEX_REVOKE_TOKEN_URL_OVERRIDE=f"http://127.0.0.1:{server.server_port}/test/revoke",
+               CODEX_REFRESH_TOKEN_URL_OVERRIDE=f"http://127.0.0.1:{server.server_port}/test/token")
     cwd = root / "workspace"
     cwd.mkdir()
     nested = cwd / "nested"
@@ -339,14 +360,17 @@ def smoke(binary, root, server):
         terminal.wait_for(lambda: terminal.shows_account_footer("beta"), timeout=30)
     print("PASS resumed session shows its saved account despite a higher-ranked alternative", flush=True)
 
+    beta_auth = home / "account-routing" / "profiles" / "beta" / "auth.json"
+    beta_before = beta_auth.read_bytes()
     server.unauthorized.add("beta")
     with launch(binary, env, cwd, "resume", existing) as terminal:
         terminal.expect("Number or Enter to cancel:")
-        terminal.expect("needs a new login")
+        assert b"beta | usage unavailable" in terminal.output, terminal.output
+        assert b"needs a new login" not in terminal.output
+    assert beta_auth.read_bytes() == beta_before
     server.unauthorized.clear()
-    print("PASS service rejection requires renewing the linked login", flush=True)
+    print("PASS quota 401 leaves credentials alone and reports unavailable usage", flush=True)
 
-    beta_auth = home / "account-routing" / "profiles" / "beta" / "auth.json"
     logout = subprocess.run([binary, "accounts", "logout", "beta"], cwd=cwd, env=env,
                             text=True, capture_output=True, timeout=15)
     assert logout.returncode == 0, logout.stderr
@@ -373,6 +397,8 @@ def smoke(binary, root, server):
         assert json.loads(binding.read_text())["alias"] == "alpha"
     print("PASS legacy session with no account is assigned on first successful opening", flush=True)
 
+    verify_refresh(binary, env, cwd, home, server)
+
     config.write_text(settings)
     with launch(binary, env, cwd) as terminal:
         terminal.wait_for(lambda: b"gpt-5.1-codex" in terminal.output or b"Codex v0.172.0" in terminal.output,
@@ -381,6 +407,52 @@ def smoke(binary, root, server):
         assert not terminal.shows_account_footer("default")
     assert default_auth.read_bytes() == default_before
     print("PASS opt-out and original credential isolation", flush=True)
+
+
+def verify_refresh(binary, env, cwd, home, server):
+    alpha_auth = home / "account-routing" / "profiles" / "alpha" / "auth.json"
+
+    def reset_credentials():
+        alpha_auth.write_text(json.dumps(synthetic_auth("alpha", expires_in=60)))
+        server.refresh_calls.clear()
+        server.refresh_received.clear()
+
+    reset_credentials()
+    with launch(binary, env, cwd, "account", "alpha") as first:
+        assert server.refresh_received.wait(10)
+        with launch(binary, env, cwd, "account", "alpha") as second:
+            # Give the second process time to read the old credentials while
+            # the first exchange is waiting for its response.
+            time.sleep(1.5)
+            server.refresh_release.set()
+            first.expect("Codex account: alpha", timeout=15)
+            second.expect("Codex account: alpha", timeout=15)
+    assert server.refresh_calls == ["fake-refresh-alpha"], server.refresh_calls
+    assert json.loads(alpha_auth.read_text())["tokens"]["refresh_token"] == "fake-refresh-rotated"
+    print("PASS concurrent launches redeem one refresh token and reuse the saved credentials", flush=True)
+
+    reset_credentials()
+    server.refresh_delay = 9.5
+    with launch(binary, env, cwd, "account", "alpha") as terminal:
+        terminal.expect("Account alpha is usage unavailable", timeout=20)
+        terminal.wait_for_exit()
+    assert server.refresh_calls == ["fake-refresh-alpha"]
+    assert json.loads(alpha_auth.read_text())["tokens"]["refresh_token"] == "fake-refresh-rotated"
+    with launch(binary, env, cwd, "account", "alpha") as terminal:
+        terminal.expect("Codex account: alpha")
+    assert server.refresh_calls == ["fake-refresh-alpha"]
+    print("PASS quota deadline waits for a started refresh to persist its rotated token", flush=True)
+
+    reset_credentials()
+    revoked_auth = alpha_auth.read_bytes()
+    server.refresh_rejected = True
+    with launch(binary, env, cwd, "account", "alpha") as terminal:
+        terminal.expect("Account alpha is signed out or needs a new login")
+    # On rejection there is no rotated credential for the other auth managers
+    # to reload. Every attempt must still target the same selected profile.
+    assert set(server.refresh_calls) == {"fake-refresh-alpha"}
+    assert alpha_auth.read_bytes() == revoked_auth
+    print("PASS confirmed OAuth revocation asks for a new login", flush=True)
 
 
 def main():

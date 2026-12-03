@@ -1,5 +1,6 @@
 //! Process-local storage selection for the interactive CLI. The Codex home stays shared.
 
+use std::fs::{File, OpenOptions};
 use std::io;
 use std::io::Write;
 use std::path::Path;
@@ -82,6 +83,31 @@ pub(crate) fn auth_home(home: &Path) -> PathBuf {
         .get()
         .filter(|route| route.home == home)
         .map_or_else(|| home.to_path_buf(), |route| route.storage.clone())
+}
+
+pub fn is_active() -> bool {
+    ROUTING.get().is_some()
+}
+
+pub(crate) fn is_routed_storage(profile: &Path) -> bool {
+    ROUTING.get().is_some_and(|route| route.storage == profile)
+}
+
+/// Hold this across the OAuth exchange and token commit. The launcher also
+/// takes this lock before shutting down a quota helper.
+pub async fn lock_refresh(profile: PathBuf) -> io::Result<File> {
+    tokio::task::spawn_blocking(move || {
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(profile.join("refresh.lock"))?;
+        lock.lock()?;
+        Ok(lock)
+    })
+    .await
+    .map_err(io::Error::other)?
 }
 
 pub fn thread_account(home: &Path, thread: ThreadId) -> io::Result<Option<ThreadAccount>> {

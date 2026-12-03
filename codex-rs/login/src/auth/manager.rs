@@ -3747,6 +3747,38 @@ impl AuthManager {
         tokens: TokenData,
         reason: RefreshReason,
     ) -> Result<(), RefreshTokenError> {
+        let storage = Arc::clone(auth.storage());
+        let profile_lock = if let Some(profile) = storage
+            .persistent_home()
+            .filter(|profile| crate::account_routing::is_routed_storage(profile))
+        {
+            let lock = crate::account_routing::lock_refresh(profile.to_path_buf()).await?;
+            let stored = load_stored_auth(Arc::clone(&storage))
+                .await?
+                .filter(|stored| stored.resolved_mode() == AuthMode::Chatgpt)
+                .and_then(|stored| stored.tokens)
+                .filter(|stored| same_login_for_persistence(&tokens, stored))
+                .ok_or_else(|| {
+                    std::io::Error::other("Account credentials changed before refresh.")
+                })?;
+            if stored.refresh_token != tokens.refresh_token
+                || stored.access_token != tokens.access_token
+            {
+                return match self
+                    .reload_if_account_id_matches(tokens.account_id.as_deref())
+                    .await?
+                {
+                    ReloadOutcome::ReloadedChanged | ReloadOutcome::ReloadedNoChange => Ok(()),
+                    ReloadOutcome::Skipped => Err(std::io::Error::other(
+                        "Could not reload refreshed account credentials.",
+                    )
+                    .into()),
+                };
+            }
+            Some(lock)
+        } else {
+            None
+        };
         let endpoint = refresh_token_endpoint(tokens.oauth_provenance.as_ref());
         let client_id = tokens
             .oauth_provenance
@@ -3758,12 +3790,16 @@ impl AuthManager {
             .lock()
             .map_err(|_| std::io::Error::other("Refresh progress is unavailable."))?
             .replace(tokens.clone());
-        let result: Result<(), RefreshTokenError> = async {
+        let routed = profile_lock.is_some();
+        let client = auth.client().clone();
+        let originator = codex_otel::auth_storage::AuthStorageOriginator::current();
+        let exchange = async move {
+            let _profile_lock = profile_lock;
             let refresh_response = request_chatgpt_token_refresh(
                 tokens.refresh_token.clone(),
                 &endpoint,
                 &client_id,
-                auth.client(),
+                &client,
                 reason,
             )
             .await?;
@@ -3774,8 +3810,6 @@ impl AuthManager {
                 endpoint == format!("{}/oauth/token", provenance.issuer.trim_end_matches('/'))
             });
 
-            let storage = Arc::clone(auth.storage());
-            let originator = codex_otel::auth_storage::AuthStorageOriginator::current();
             tokio::task::spawn_blocking(move || {
                 originator.sync_scope(|| {
                     persist_tokens(
@@ -3796,8 +3830,16 @@ impl AuthManager {
             })?
             .map_err(RefreshTokenError::from)?;
             Ok(())
-        }
-        .await;
+        };
+        let result: Result<(), RefreshTokenError> = if routed {
+            // Request cancellation must not discard a rotated token. The task
+            // holds the profile lock until the exchange and persistence finish.
+            tokio::spawn(exchange)
+                .await
+                .map_err(|_| std::io::Error::other("Credential refresh task failed."))?
+        } else {
+            exchange.await
+        };
         // Dropping this future while exchange or persistence is pending leaves
         // the attempted generation recorded. A known failure cannot settle an
         // earlier cancelled attempt; successful persistence can.
