@@ -1,6 +1,7 @@
 //! Process-local credential selection for the CLI. The Codex home stays shared.
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
+use std::fs::OpenOptions;
 use std::io;
 use std::io::Write;
 use std::path::Path;

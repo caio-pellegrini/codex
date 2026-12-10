@@ -1,30 +1,51 @@
 //! Choose credentials before starting a local Codex session.
 
 use std::collections::HashSet;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::fs::File;
+use std::fs::OpenOptions;
+use std::fs::{self};
+use std::io::Write;
+use std::io::{self};
+use std::path::Path;
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::Context;
+use anyhow::Result;
+use anyhow::bail;
+use anyhow::ensure;
 use codex_app_server_protocol::GetAccountRateLimitsResponse;
 use codex_app_server_protocol::Model;
 use codex_app_server_protocol::ModelListResponse;
 use codex_config::config_toml::AccountRoutingToml;
 use codex_exec::Command as ExecCommand;
-use codex_login::account_routing::{
-    AccountIdentity, ThreadAccount, activate, active_account, lock_refresh, profile_home,
-    thread_account,
-};
-use codex_login::{AuthCredentialsStoreMode, AuthKeyringBackendKind, load_auth_dot_json};
+use codex_login::AuthCredentialsStoreMode;
+use codex_login::AuthKeyringBackendKind;
+use codex_login::account_routing::AccountIdentity;
+use codex_login::account_routing::ThreadAccount;
+use codex_login::account_routing::activate;
+use codex_login::account_routing::active_account;
+use codex_login::account_routing::lock_refresh;
+use codex_login::account_routing::profile_home;
+use codex_login::account_routing::thread_account;
+use codex_login::load_auth_dot_json;
 use codex_protocol::ThreadId;
-use codex_tui::{AccountRoutingFailure, Cli as TuiCli};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_json::{Value, json};
+use codex_tui::AccountRoutingFailure;
+use codex_tui::Cli as TuiCli;
+use serde::Deserialize;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use serde_json::json;
 use tempfile::NamedTempFile;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::io::AsyncBufReadExt;
+use tokio::io::AsyncWriteExt;
+use tokio::io::BufReader;
+use tokio::process::Child;
+use tokio::process::ChildStdin;
+use tokio::process::ChildStdout;
+use tokio::process::Command;
 
 const PROFILE_ENV: &str = "CODEX_INTERNAL_ROUTED_ACCOUNT";
 pub(crate) const PICKER_RESULT_ENV: &str = "CODEX_INTERNAL_RESUME_PICKER_RESULT";
