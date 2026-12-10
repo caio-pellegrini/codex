@@ -456,7 +456,7 @@ def smoke(binary, root, server):
     verify_refresh(binary, env, cwd, home, server)
 
     config.write_text(settings)
-    with launch(binary, env, cwd) as terminal:
+    with launch(binary, env, cwd, "--no-daemon") as terminal:
         terminal.wait_for(lambda: server.models[0]["slug"].encode() in terminal.output.lower()
                           or b"(v0.172.0)" in terminal.output,
                           timeout=30)
