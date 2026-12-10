@@ -30,6 +30,10 @@ class QuotaServer(http.server.ThreadingHTTPServer):
         self.failed = set()
         self.unauthorized = set()
         self.calls = []
+        self.inference_calls = []
+        self.inference_failures = {}
+        model_file = Path(__file__).resolve().parents[1] / "codex-rs/models-manager/models.json"
+        self.models = json.loads(model_file.read_text())["models"][:2]
         self.refresh_calls = []
         self.refresh_received = threading.Event()
         self.refresh_release = threading.Event()
@@ -39,6 +43,8 @@ class QuotaServer(http.server.ThreadingHTTPServer):
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
     def log_message(self, *_args):
         pass
 
@@ -70,12 +76,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "account_routing_override": "NO_CONSTRAINT",
             }]})
         elif path.endswith("/models"):
-            self.reply(200, {"models": []})
+            self.reply(200, {"models": self.server.models})
+        elif path.endswith("/responses"):
+            self.reply(426, {})
         else:
             self.reply(404, {})
 
     def do_POST(self):
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        if self.path.split("?", 1)[0].endswith("/responses"):
+            return self.respond_to_inference(json.loads(body))
         if self.path != "/test/token":
             return self.reply(200 if self.path == "/test/revoke" else 404, {})
 
@@ -93,6 +103,28 @@ class Handler(http.server.BaseHTTPRequestHandler):
             "refresh_token": "fake-refresh-rotated",
         })
 
+    def respond_to_inference(self, request):
+        alias = self.headers.get("ChatGPT-Account-ID", "").removeprefix("fake-workspace-")
+        self.server.inference_calls.append((alias, request))
+        if alias in self.server.inference_failures:
+            return self.reply(*self.server.inference_failures[alias])
+        response_id = f"response-{len(self.server.inference_calls)}"
+        events = [
+            {"type": "response.created", "response": {"id": response_id}},
+            {"type": "response.output_item.done", "item": {
+                "type": "message", "role": "assistant", "id": f"message-{response_id}",
+                "content": [{"type": "output_text", "text": "Fixture reply"}],
+            }},
+            {"type": "response.completed", "response": {"id": response_id}},
+        ]
+        payload = "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(payload)
+
     @staticmethod
     def window(percent, seconds):
         return {
@@ -102,11 +134,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             "reset_at": int(time.time()) + 300,
         }
 
-    def reply(self, status, payload):
+    def reply(self, status, payload, headers=None):
         body = json.dumps(payload).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(body)
 
@@ -208,7 +243,12 @@ def launch(binary, env, cwd, *args):
         terminal.close()
 
 
-def smoke(binary, root, server):
+def run_exec(binary, env, cwd, *args):
+    return subprocess.run([binary, "exec", "--json", "--skip-git-repo-check", *args], cwd=cwd, env=env,
+                          stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=45)
+
+
+def smoke(binary, root, server, previous_binary=None):
     home = root / "codex"
     home.mkdir()
     env = {key: value for key, value in os.environ.items()
@@ -224,13 +264,17 @@ def smoke(binary, root, server):
     nested.mkdir()
     settings = (
         f'chatgpt_base_url = "http://127.0.0.1:{server.server_port}/backend-api/"\n'
+        f'openai_base_url = "http://127.0.0.1:{server.server_port}/inference"\n'
         'check_for_update_on_startup = false\n'
-        'model = "gpt-5.1-codex"\n'
+        f'model = "{server.models[0]["slug"]}"\n'
         'approval_policy = "never"\n'
+        '[features]\nenable_request_compression = false\n'
         '[projects.' + json.dumps(str(cwd)) + ']\ntrust_level = "trusted"\n'
     )
+    routed_settings = (settings + '\n[account_routing]\naccounts = ["alpha", "beta"]\n'
+                       '[account_routing.folders]\n' + json.dumps(str(nested)) + ' = ["beta"]\n')
     config = home / "config.toml"
-    config.write_text(settings)
+    config.write_text(routed_settings)
     default_auth = home / "auth.json"
     default_auth.write_text(json.dumps(synthetic_auth("default")))
     default_before = default_auth.read_bytes()
@@ -238,6 +282,21 @@ def smoke(binary, root, server):
         directory = home / "account-routing" / "profiles" / alias
         directory.mkdir(parents=True)
         (directory / "auth.json").write_text(json.dumps(synthetic_auth(alias)))
+
+    if previous_binary is not None:
+        result = run_exec(previous_binary, env, cwd, "PreviousVersionFixture")
+        assert result.returncode == 0, (result.stdout, result.stderr)
+        events = [json.loads(line) for line in result.stdout.splitlines()]
+        thread = next(event["thread_id"] for event in events if event["type"] == "thread.started")
+        binding = home / "account-routing" / "bindings" / f"{thread}.json"
+        previous_binding = binding.read_bytes()
+        result = run_exec(binary, env, cwd, "resume", thread, "UpgradeResumeFixture")
+        assert result.returncode == 0 and "Codex account: alpha" in result.stderr, (result.stdout, result.stderr)
+        assert binding.read_bytes() == previous_binding
+        assert any(alias == "alpha" and "PreviousVersionFixture" in json.dumps(request)
+                   and "UpgradeResumeFixture" in json.dumps(request)
+                   for alias, request in server.inference_calls), server.inference_calls
+        print("PASS upgrade resumes a real session and preserves its account binding", flush=True)
 
     def list_accounts():
         result = subprocess.run([binary, "accounts", "list"], cwd=cwd, env=env,
@@ -264,9 +323,6 @@ def smoke(binary, root, server):
     server.unauthorized.clear()
     print("PASS account list reports live quota, rejected credentials, unavailable usage and missing sign-in", flush=True)
 
-    config.write_text(settings + '\n[account_routing]\naccounts = ["alpha", "beta"]\n'
-                      '[account_routing.folders]\n' + json.dumps(str(nested)) + ' = ["beta"]\n')
-
     with launch(binary, env, cwd) as terminal:
         terminal.expect("Codex account: alpha")
     print("PASS ranked by the tightest window", flush=True)
@@ -291,6 +347,20 @@ def smoke(binary, root, server):
     with launch(binary, env, nested) as terminal:
         terminal.expect("Codex account: beta")
     print("PASS most specific folder rule", flush=True)
+
+    verify_exec_and_failover(binary, env, cwd, nested, home, server)
+
+    # These unsupported Cloud settings fail before the Cloud backend is contacted.
+    # A local quota probe would show that the launcher applied the fork's local routing first.
+    quota_checks = len(server.calls)
+    cloud_error = "--cloud cannot apply local provider, profile, permission, or worktree options"
+    result = run_exec(binary, env, cwd, "--cloud", "--sandbox", "read-only", "CloudExecFixture")
+    assert result.returncode != 0 and cloud_error in result.stderr, (result.stdout, result.stderr)
+    with launch(binary, env, cwd, "--cloud", "--sandbox", "read-only") as terminal:
+        terminal.expect(cloud_error)
+        assert b"Codex account:" not in terminal.output
+    assert len(server.calls) == quota_checks, server.calls[quota_checks:]
+    print("PASS interactive and scripted Cloud launches skip local account routing", flush=True)
 
     server.limits.update(alpha=(20, 30), beta=(20, 30))
     with launch(binary, env, cwd) as first:
@@ -361,20 +431,15 @@ def smoke(binary, root, server):
     print("PASS Escape from the visual picker starts a fresh routed session", flush=True)
 
     server.limits["alpha"] = (100, 0)
-    with launch(binary, env, cwd, "resume", existing) as terminal:
-        terminal.expect("Number or Enter to cancel:")
-        terminal.expect("at its usage limit (reset:")
-        terminal.send(b"\n")
-        terminal.expect("No Codex account selected")
-        assert b"Codex account:" not in terminal.output
-    with launch(binary, env, cwd, "resume", existing) as terminal:
-        terminal.expect("Number or Enter to cancel:")
-        terminal.send(b"2\n")
+    with launch(binary, env, cwd, "resume") as terminal:
+        terminal.expect("RoutingPickerFixture", timeout=30)
+        terminal.send(b"\r")
         terminal.expect("Codex account: beta")
+        assert b"Number or Enter to cancel" not in terminal.output
         binding = home / "account-routing" / "bindings" / f"{existing}.json"
         terminal.wait_for(binding.exists, timeout=30)
         assert json.loads(binding.read_text())["alias"] == "beta"
-    print("PASS exhausted-account picker, cancellation and persisted reassignment", flush=True)
+    print("PASS resume automatically replaces an exhausted account and records the reassignment", flush=True)
 
     server.limits["alpha"] = (0, 0)
     with launch(binary, env, cwd, "resume", existing) as terminal:
@@ -385,8 +450,9 @@ def smoke(binary, root, server):
     beta_auth = home / "account-routing" / "profiles" / "beta" / "auth.json"
     beta_before = beta_auth.read_bytes()
     server.unauthorized.add("beta")
+    server.limits["alpha"] = (100, 100)
     with launch(binary, env, cwd, "resume", existing) as terminal:
-        terminal.expect("Number or Enter to cancel:")
+        terminal.expect("No Codex account selected")
         assert b"beta | usage unavailable (server rejected the credential)" in terminal.output, terminal.output
         assert b"needs a new login" not in terminal.output
     assert beta_auth.read_bytes() == beta_before
@@ -399,9 +465,10 @@ def smoke(binary, root, server):
     assert not beta_auth.exists()
     assert default_auth.read_bytes() == default_before
     with launch(binary, env, cwd, "resume", existing) as terminal:
-        terminal.expect("Number or Enter to cancel:")
-        terminal.expect("needs a new login")
-    print("PASS session whose linked account needs login", flush=True)
+        terminal.expect("No Codex account selected")
+        assert b"needs a new login" in terminal.output
+    server.limits["alpha"] = (0, 0)
+    print("PASS resume reports exhaustion when no saved account can continue", flush=True)
 
     unowned = str(uuid.uuid4())
     metadata = dict(existing_line["payload"], id=unowned, session_id=unowned)
@@ -411,8 +478,6 @@ def smoke(binary, root, server):
         json.dumps(dict(existing_line, payload=metadata)) + "\n" + json.dumps(test_item) + "\n"
     )
     with launch(binary, env, cwd, "resume", unowned) as terminal:
-        terminal.expect("the session has no matching account")
-        terminal.send(b"1\n")
         terminal.expect("Codex account: alpha")
         binding = home / "account-routing" / "bindings" / f"{unowned}.json"
         terminal.wait_for(binding.exists, timeout=30)
@@ -422,13 +487,82 @@ def smoke(binary, root, server):
     verify_refresh(binary, env, cwd, home, server)
 
     config.write_text(settings)
-    with launch(binary, env, cwd) as terminal:
-        terminal.wait_for(lambda: b"gpt-5.1-codex" in terminal.output or b"Codex v0.172.0" in terminal.output,
+    version = subprocess.check_output([binary, "--version"], env=env).strip().split()[-1]
+    with launch(binary, env, cwd, "--no-daemon") as terminal:
+        terminal.wait_for(lambda: server.models[0]["slug"].encode() in terminal.output.lower()
+                          or b"(v" + version + b")" in terminal.output,
                           timeout=30)
         assert b"Codex account:" not in terminal.output
         assert not terminal.shows_account_footer("default")
     assert default_auth.read_bytes() == default_before
     print("PASS opt-out and original credential isolation", flush=True)
+
+
+def verify_exec_and_failover(binary, env, cwd, nested, home, server):
+    result = run_exec(binary, env, cwd, "ExecRoutingFixture")
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert "Codex account: alpha" in result.stderr, result.stderr
+    events = [json.loads(line) for line in result.stdout.splitlines()]
+    assert any(event["type"] == "turn.completed" for event in events), events
+    assert any(alias == "alpha" and "ExecRoutingFixture" in json.dumps(request)
+               for alias, request in server.inference_calls), server.inference_calls
+    exec_thread = next(event["thread_id"] for event in events if event["type"] == "thread.started")
+    result = run_exec(binary, env, cwd, "resume", exec_thread, "ExecResumeRoutingFixture")
+    assert result.returncode == 0 and "Codex account: alpha" in result.stderr, (result.stdout, result.stderr)
+    assert any(alias == "alpha" and "ExecResumeRoutingFixture" in json.dumps(request)
+               for alias, request in server.inference_calls), server.inference_calls
+    result = run_exec(binary, env, cwd, "-C", str(nested), "ExecFolderFixture")
+    assert result.returncode == 0 and "Codex account: beta" in result.stderr, (result.stdout, result.stderr)
+    server.limits.update(alpha=(100, 100), beta=(100, 100))
+    result = run_exec(binary, env, cwd, "ExecUnavailableFixture")
+    assert result.returncode != 0 and not result.stdout, (result.stdout, result.stderr)
+    assert "No eligible Codex account has confirmed available usage" in result.stderr, result.stderr
+    server.limits.update(alpha=(60, 10), beta=(10, 90))
+    print("PASS exec ranks accounts, honors -C, and keeps JSON stdout machine-readable", flush=True)
+
+    def verify_failover(prompt, response, reason):
+        server.inference_calls.clear()
+        server.inference_failures["alpha"] = response
+        with launch(binary, env, cwd, prompt) as terminal:
+            terminal.expect("Codex account: alpha")
+            terminal.expect(reason, timeout=45)
+            terminal.expect("Codex account: beta (resuming with ", timeout=45)
+            resume_id = re.search(rb"Resuming session ([a-f0-9-]{36}) with beta", terminal.output)[1].decode()
+            binding = home / "account-routing" / "bindings" / f"{resume_id}.json"
+            rollout = next((home / "sessions").glob(f"*/*/*/*-{resume_id}.jsonl"))
+
+            def continuation_completed():
+                return any(json.loads(line).get("payload", {}).get("last_agent_message") == "Fixture reply"
+                           for line in rollout.read_text().splitlines(keepends=True) if line.endswith("\n"))
+
+            terminal.wait_for(continuation_completed, timeout=45)
+            assert json.loads(binding.read_text())["alias"] == "beta"
+        server.inference_failures.clear()
+        failed_request = next(request for alias, request in server.inference_calls
+                              if alias == "alpha" and prompt in json.dumps(request))
+        resumed_request = next(request for alias, request in server.inference_calls
+                               if alias == "beta" and "Continue the interrupted task" in json.dumps(request))
+        assert prompt in json.dumps(resumed_request), resumed_request
+        assert resumed_request["model"] != failed_request["model"], resumed_request["model"]
+
+    verify_failover("WorkspaceFailoverFixture", (
+        429, {"error": {"type": "usage_limit_reached", "plan_type": "team"}},
+        {"x-codex-rate-limit-reached-type": "workspace_member_credits_depleted"},
+    ), "Your workspace is out of credits")
+    print("PASS workspace credit failure resumes the same thread with a different account and model", flush=True)
+
+    verify_failover("PersonalQuotaFailoverFixture", (
+        429, {"error": {"type": "usage_limit_reached", "plan_type": "plus"}},
+    ), "hit your usage limit")
+    print("PASS personal usage limit follows the same continuation path", flush=True)
+
+    server.refresh_rejected = True
+    try:
+        verify_failover("ExpiredLoginFailoverFixture", (401, {"error": {"code": "token_expired"}}),
+                        "refresh token was revoked")
+    finally:
+        server.refresh_rejected = False
+    print("PASS an expired access token with rejected refresh switches accounts", flush=True)
 
 
 def verify_refresh(binary, env, cwd, home, server):
@@ -480,13 +614,15 @@ def verify_refresh(binary, env, cwd, home, server):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
+    parser.add_argument("--previous-binary", type=Path)
     args = parser.parse_args()
     server = QuotaServer()
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
         with tempfile.TemporaryDirectory(prefix="codex-routing-test-") as workspace:
-            smoke(args.binary.resolve(strict=True), Path(workspace), server)
+            previous = args.previous_binary.resolve(strict=True) if args.previous_binary else None
+            smoke(args.binary.resolve(strict=True), Path(workspace), server, previous)
     finally:
         server.shutdown()
         server.server_close()
