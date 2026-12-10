@@ -1,6 +1,6 @@
 # Instalar e usar o Codex CLI deste fork
 
-Este fork é baseado no Codex CLI 0.172.0.
+Este fork é baseado no Codex CLI 0.175.0.
 
 ## O que muda em relação ao Codex oficial
 
@@ -15,6 +15,8 @@ Este fork é baseado no Codex CLI 0.172.0.
 
 O apelido aparece na barra de status e a conta fica vinculada à sessão enquanto ela está em uso. A seleção de contas é opcional. Sem `[account_routing]`, o CLI usa o login padrão e o seletor continua mostrando o histórico local de todas as contas.
 
+`codex --cloud`, `codex resume --cloud` e `codex exec --cloud` usam a autenticação e os ambientes do Codex Cloud. A seleção por cota dos perfis do fork vale para sessões locais.
+
 Se uma sessão interativa com seleção automática parar por limite de uso, falta de créditos ou rejeição do login, o CLI pode reabrir a conversa pelo mesmo ID e pedir ao agente que continue a tarefa. Ele só tenta contas habilitadas para a pasta com cota confirmada e prefere outro modelo do catálogo da conta de destino. O comando `codex account <apelido>` mantém a conta escolhida explicitamente. Se houver texto ou imagens pendentes no compositor, o CLI deixa a sessão aberta para preservar esse conteúdo.
 
 ## Instalação no Linux x86-64
@@ -22,7 +24,7 @@ Se uma sessão interativa com seleção automática parar por limite de uso, fal
 Você vai precisar de Git, Docker, GitHub CLI autenticado, Python 3.11 ou superior e `bwrap` no `PATH`. Execute os blocos no mesmo terminal Bash e pare se um comando falhar.
 
 ```bash
-version=0.172.0
+version=0.175.0
 git clone --branch caio/main https://github.com/caio-pellegrini/codex.git codex-caio
 cd codex-caio
 src="$PWD"
@@ -64,7 +66,7 @@ fi
 python3 "$src/scripts/test-account-routing.py" "$package/bin/codex"
 ```
 
-A última linha testa o binário em um diretório temporário, com contas fictícias.
+A última linha testa o binário em um diretório temporário, com contas fictícias. Para testar também a migração de um histórico local, acrescente `--previous-binary /caminho/do/codex-anterior`.
 
 Para usar o fork com o comando `codex`, coloque `~/.local/bin` antes da instalação anterior no `PATH`. Guarde o destino do link atual, se houver, para poder voltar à versão anterior.
 

@@ -243,7 +243,12 @@ def launch(binary, env, cwd, *args):
         terminal.close()
 
 
-def smoke(binary, root, server):
+def run_exec(binary, env, cwd, *args):
+    return subprocess.run([binary, "exec", "--json", "--skip-git-repo-check", *args], cwd=cwd, env=env,
+                          stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=45)
+
+
+def smoke(binary, root, server, previous_binary=None):
     home = root / "codex"
     home.mkdir()
     env = {key: value for key, value in os.environ.items()
@@ -266,8 +271,10 @@ def smoke(binary, root, server):
         '[features]\nenable_request_compression = false\n'
         '[projects.' + json.dumps(str(cwd)) + ']\ntrust_level = "trusted"\n'
     )
+    routed_settings = (settings + '\n[account_routing]\naccounts = ["alpha", "beta"]\n'
+                       '[account_routing.folders]\n' + json.dumps(str(nested)) + ' = ["beta"]\n')
     config = home / "config.toml"
-    config.write_text(settings)
+    config.write_text(routed_settings)
     default_auth = home / "auth.json"
     default_auth.write_text(json.dumps(synthetic_auth("default")))
     default_before = default_auth.read_bytes()
@@ -275,6 +282,21 @@ def smoke(binary, root, server):
         directory = home / "account-routing" / "profiles" / alias
         directory.mkdir(parents=True)
         (directory / "auth.json").write_text(json.dumps(synthetic_auth(alias)))
+
+    if previous_binary is not None:
+        result = run_exec(previous_binary, env, cwd, "PreviousVersionFixture")
+        assert result.returncode == 0, (result.stdout, result.stderr)
+        events = [json.loads(line) for line in result.stdout.splitlines()]
+        thread = next(event["thread_id"] for event in events if event["type"] == "thread.started")
+        binding = home / "account-routing" / "bindings" / f"{thread}.json"
+        previous_binding = binding.read_bytes()
+        result = run_exec(binary, env, cwd, "resume", thread, "UpgradeResumeFixture")
+        assert result.returncode == 0 and "Codex account: alpha" in result.stderr, (result.stdout, result.stderr)
+        assert binding.read_bytes() == previous_binding
+        assert any(alias == "alpha" and "PreviousVersionFixture" in json.dumps(request)
+                   and "UpgradeResumeFixture" in json.dumps(request)
+                   for alias, request in server.inference_calls), server.inference_calls
+        print("PASS upgrade resumes a real session and preserves its account binding", flush=True)
 
     def list_accounts():
         result = subprocess.run([binary, "accounts", "list"], cwd=cwd, env=env,
@@ -300,9 +322,6 @@ def smoke(binary, root, server):
     server.limits["beta"] = (10, 90)
     server.unauthorized.clear()
     print("PASS account list reports live quota, rejected credentials, unavailable usage and missing sign-in", flush=True)
-
-    config.write_text(settings + '\n[account_routing]\naccounts = ["alpha", "beta"]\n'
-                      '[account_routing.folders]\n' + json.dumps(str(nested)) + ' = ["beta"]\n')
 
     with launch(binary, env, cwd) as terminal:
         terminal.expect("Codex account: alpha")
@@ -330,6 +349,18 @@ def smoke(binary, root, server):
     print("PASS most specific folder rule", flush=True)
 
     verify_exec_and_failover(binary, env, cwd, nested, home, server)
+
+    # These unsupported Cloud settings fail before the Cloud backend is contacted.
+    # A local quota probe would show that the launcher applied the fork's local routing first.
+    quota_checks = len(server.calls)
+    cloud_error = "--cloud cannot apply local provider, profile, permission, or worktree options"
+    result = run_exec(binary, env, cwd, "--cloud", "--sandbox", "read-only", "CloudExecFixture")
+    assert result.returncode != 0 and cloud_error in result.stderr, (result.stdout, result.stderr)
+    with launch(binary, env, cwd, "--cloud", "--sandbox", "read-only") as terminal:
+        terminal.expect(cloud_error)
+        assert b"Codex account:" not in terminal.output
+    assert len(server.calls) == quota_checks, server.calls[quota_checks:]
+    print("PASS interactive and scripted Cloud launches skip local account routing", flush=True)
 
     server.limits.update(alpha=(20, 30), beta=(20, 30))
     with launch(binary, env, cwd) as first:
@@ -456,9 +487,10 @@ def smoke(binary, root, server):
     verify_refresh(binary, env, cwd, home, server)
 
     config.write_text(settings)
+    version = subprocess.check_output([binary, "--version"], env=env).strip().split()[-1]
     with launch(binary, env, cwd, "--no-daemon") as terminal:
         terminal.wait_for(lambda: server.models[0]["slug"].encode() in terminal.output.lower()
-                          or b"(v0.172.0)" in terminal.output,
+                          or b"(v" + version + b")" in terminal.output,
                           timeout=30)
         assert b"Codex account:" not in terminal.output
         assert not terminal.shows_account_footer("default")
@@ -467,11 +499,7 @@ def smoke(binary, root, server):
 
 
 def verify_exec_and_failover(binary, env, cwd, nested, home, server):
-    def run_exec(*args):
-        return subprocess.run([binary, "exec", "--json", "--skip-git-repo-check", *args], cwd=cwd, env=env,
-                              stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=45)
-
-    result = run_exec("ExecRoutingFixture")
+    result = run_exec(binary, env, cwd, "ExecRoutingFixture")
     assert result.returncode == 0, (result.stdout, result.stderr)
     assert "Codex account: alpha" in result.stderr, result.stderr
     events = [json.loads(line) for line in result.stdout.splitlines()]
@@ -479,14 +507,14 @@ def verify_exec_and_failover(binary, env, cwd, nested, home, server):
     assert any(alias == "alpha" and "ExecRoutingFixture" in json.dumps(request)
                for alias, request in server.inference_calls), server.inference_calls
     exec_thread = next(event["thread_id"] for event in events if event["type"] == "thread.started")
-    result = run_exec("resume", exec_thread, "ExecResumeRoutingFixture")
+    result = run_exec(binary, env, cwd, "resume", exec_thread, "ExecResumeRoutingFixture")
     assert result.returncode == 0 and "Codex account: alpha" in result.stderr, (result.stdout, result.stderr)
     assert any(alias == "alpha" and "ExecResumeRoutingFixture" in json.dumps(request)
                for alias, request in server.inference_calls), server.inference_calls
-    result = run_exec("-C", str(nested), "ExecFolderFixture")
+    result = run_exec(binary, env, cwd, "-C", str(nested), "ExecFolderFixture")
     assert result.returncode == 0 and "Codex account: beta" in result.stderr, (result.stdout, result.stderr)
     server.limits.update(alpha=(100, 100), beta=(100, 100))
-    result = run_exec("ExecUnavailableFixture")
+    result = run_exec(binary, env, cwd, "ExecUnavailableFixture")
     assert result.returncode != 0 and not result.stdout, (result.stdout, result.stderr)
     assert "No eligible Codex account has confirmed available usage" in result.stderr, result.stderr
     server.limits.update(alpha=(60, 10), beta=(10, 90))
@@ -586,13 +614,15 @@ def verify_refresh(binary, env, cwd, home, server):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
+    parser.add_argument("--previous-binary", type=Path)
     args = parser.parse_args()
     server = QuotaServer()
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
         with tempfile.TemporaryDirectory(prefix="codex-routing-test-") as workspace:
-            smoke(args.binary.resolve(strict=True), Path(workspace), server)
+            previous = args.previous_binary.resolve(strict=True) if args.previous_binary else None
+            smoke(args.binary.resolve(strict=True), Path(workspace), server, previous)
     finally:
         server.shutdown()
         server.server_close()

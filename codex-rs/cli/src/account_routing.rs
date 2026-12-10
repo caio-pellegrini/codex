@@ -522,7 +522,9 @@ fn binding(home: &Path, account: &Account) -> Result<ThreadAccount> {
 }
 
 pub(crate) async fn prepare_exec(cli: &mut codex_exec::Cli) -> Result<Option<AccountLease>> {
-    if cli.remote.is_some()
+    if cli.cloud.enabled
+        || cli.cloud.environment.is_some()
+        || cli.remote.is_some()
         || cli.remote_auth_token_env.is_some()
         || cli.oss
         || cli.ignore_user_config
