@@ -3114,6 +3114,7 @@ enabled = true
             subcommand,
             feature_toggles: _,
             remote: _,
+            internal_account_failover: _,
         } = cli;
         interactive
             .shared
@@ -3151,6 +3152,7 @@ enabled = true
             subcommand,
             feature_toggles: _,
             remote: _,
+            internal_account_failover: _,
         } = cli;
         interactive
             .shared
@@ -3195,6 +3197,7 @@ enabled = true
             subcommand,
             feature_toggles: _,
             remote: _,
+            internal_account_failover: _,
         } = cli;
 
         let Subcommand::Archive(SessionArchiveCommand {
