@@ -68,6 +68,7 @@ pub enum RequestError {
         content_type: String,
         body: String,
         identity_error_code: Option<String>,
+        request_id: Option<String>,
     },
     Other(anyhow::Error),
 }
@@ -445,11 +446,10 @@ impl Client {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_string();
-        let identity_error_code =
+        let debug_context =
             codex_response_debug_context::extract_response_debug_context_from_headers(
                 res.codex_headers(),
-            )
-            .auth_error_code;
+            );
         let body = res.text().await?;
         if !status.is_success() {
             return Err(RequestError::UnexpectedStatus {
@@ -458,7 +458,8 @@ impl Client {
                 status,
                 content_type,
                 body,
-                identity_error_code,
+                identity_error_code: debug_context.auth_error_code,
+                request_id: debug_context.request_id,
             });
         }
         Ok((body, content_type))

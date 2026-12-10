@@ -340,6 +340,7 @@ enum Availability {
     Exhausted(Vec<i64>),
     Login,
     UsageAuthorizationRejected,
+    CredentialRefreshUnavailable,
     Unknown,
 }
 
@@ -457,8 +458,19 @@ async fn probe_quota(
         Ok(usage) => usage,
         Err(error) => match error.downcast::<QuotaAuthError>() {
             Ok(QuotaAuthError::SignInRequired) => return Ok(Availability::Login),
-            Ok(QuotaAuthError::CredentialRejected) => {
-                return Ok(Availability::UsageAuthorizationRejected);
+            Ok(QuotaAuthError::CredentialRejected(diagnostic)) => {
+                let Some(diagnostic) = diagnostic else {
+                    return Ok(Availability::UsageAuthorizationRejected);
+                };
+                let _ = record_auth_diagnostic(home, alias, &diagnostic);
+                return Ok(match diagnostic.recovery.as_str() {
+                    "refresh_token_expired"
+                    | "refresh_token_reused"
+                    | "refresh_token_invalidated"
+                    | "refresh_rejected" => Availability::Login,
+                    "refresh_unavailable" => Availability::CredentialRefreshUnavailable,
+                    _ => Availability::UsageAuthorizationRejected,
+                });
             }
             Err(error) => return Err(error),
         },
@@ -793,12 +805,9 @@ impl Continuation {
 
 fn was_attempted(attempted: &[ThreadAccount], home: &Path, alias: &str) -> bool {
     let identity = identity(home, alias);
-    attempted.iter().any(|account| {
-        account.alias == alias
-            || identity
-                .as_ref()
-                .is_some_and(|candidate| candidate.workspace == account.identity.workspace)
-    })
+    attempted
+        .iter()
+        .any(|account| account.alias == alias || identity.as_ref() == Some(&account.identity))
 }
 
 pub(crate) async fn continue_session(
@@ -813,6 +822,10 @@ pub(crate) async fn continue_session(
     attempted.push(current.clone());
     let launch_cwd = resolve_cwd(cli.cwd.as_deref())?;
     let cwd = &failure.cwd;
+    eprintln!(
+        "Checking other Codex accounts for session {}…",
+        failure.thread_id
+    );
     let mut aliases = config.session_accounts(&launch_cwd, cwd, cli.cwd.is_some());
     aliases.retain(|alias| !was_attempted(&attempted, &home, alias));
     let mut accounts = probe_accounts(&home, cwd, aliases).await;
@@ -1076,6 +1089,9 @@ fn status_label(status: &Availability) -> String {
         Availability::UsageAuthorizationRejected => {
             "usage unavailable (server rejected the credential)".to_string()
         }
+        Availability::CredentialRefreshUnavailable => {
+            "usage unavailable (credential refresh temporarily unavailable)".to_string()
+        }
         Availability::Unknown => "usage unavailable".to_string(),
     }
 }
@@ -1109,14 +1125,44 @@ fn executable(home: &Path, alias: Option<&str>) -> Result<Command> {
 #[derive(Debug)]
 enum QuotaAuthError {
     SignInRequired,
-    CredentialRejected,
+    CredentialRejected(Option<QuotaDiagnostic>),
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct QuotaDiagnostic {
+    code: String,
+    recovery: String,
+    request_id: Option<String>,
+}
+
+fn record_auth_diagnostic(home: &Path, alias: &str, diagnostic: &QuotaDiagnostic) -> Result<()> {
+    let directory = home.join("account-routing");
+    private_dir(&directory)?;
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut record = serde_json::to_vec(&json!({
+        "timestamp": chrono::Utc::now().to_rfc3339(),
+        "account": alias,
+        "failure": diagnostic,
+    }))?;
+    record.push(b'\n');
+    options
+        .open(directory.join("auth-diagnostics.jsonl"))?
+        .write_all(&record)?;
+    Ok(())
 }
 
 impl std::fmt::Display for QuotaAuthError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
             Self::SignInRequired => "ChatGPT authentication required",
-            Self::CredentialRejected => "The usage service rejected the credential",
+            Self::CredentialRejected(_) => "The usage service rejected the credential",
         })
     }
 }
@@ -1194,7 +1240,10 @@ impl Rpc {
                             .and_then(Value::as_bool)
                             == Some(true)
                         {
-                            return Err(QuotaAuthError::CredentialRejected.into());
+                            let diagnostic = message
+                                .pointer("/error/data/credentialDiagnostic")
+                                .and_then(|value| serde_json::from_value(value.clone()).ok());
+                            return Err(QuotaAuthError::CredentialRejected(diagnostic).into());
                         }
                         if message
                             .pointer("/error/message")

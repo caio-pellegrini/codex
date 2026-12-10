@@ -1852,6 +1852,9 @@ See the Codex keymap documentation for supported actions and examples."
                     ) && !has_pending_app_events && !app.reconnect.offline => {
                         if let Some(event) = active {
                             if let Some(failure) = app.account_routing_failure(&event) {
+                                if let Err(error) = app.show_shutdown_feedback(tui) {
+                                    tracing::warn!(%error, "Could not draw the account recovery transition");
+                                }
                                 AppRunControl::Exit(ExitReason::AccountRoutingFailure(Box::new(failure)))
                             } else if let Err(err) = app.handle_active_thread_event(tui, backends.session_at_mut(displayed_session), event).await {
                                 break Err(err);
