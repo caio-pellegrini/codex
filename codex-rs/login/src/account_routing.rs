@@ -1,4 +1,4 @@
-//! Process-local storage selection for the interactive CLI. The Codex home stays shared.
+//! Process-local credential selection for the CLI. The Codex home stays shared.
 
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -27,6 +27,7 @@ struct Routing {
     home: PathBuf,
     storage: PathBuf,
     binding: Option<ThreadAccount>,
+    allow_failover: bool,
 }
 
 static ROUTING: OnceLock<Routing> = OnceLock::new();
@@ -62,20 +63,34 @@ pub fn profile_home(home: &Path, alias: &str) -> io::Result<PathBuf> {
     Ok(path)
 }
 
-pub fn activate(home: PathBuf, alias: &str, binding: Option<ThreadAccount>) -> io::Result<()> {
+pub fn activate(
+    home: PathBuf,
+    alias: &str,
+    binding: Option<ThreadAccount>,
+    allow_failover: bool,
+) -> io::Result<()> {
     let storage = profile_home(&home, alias)?;
     ROUTING
         .set(Routing {
             home,
             storage,
             binding,
+            allow_failover,
         })
         .map_err(|_| io::Error::other("A Codex account is already selected for this process."))
 }
 
 /// Returns the local alias shown by an interactive routed session.
 pub fn active_account_alias() -> Option<&'static str> {
-    Some(ROUTING.get()?.binding.as_ref()?.alias.as_str())
+    Some(active_account()?.alias.as_str())
+}
+
+pub fn active_account() -> Option<&'static ThreadAccount> {
+    ROUTING.get()?.binding.as_ref()
+}
+
+pub fn allows_failover() -> bool {
+    ROUTING.get().is_some_and(|route| route.allow_failover)
 }
 
 pub(crate) fn auth_home(home: &Path) -> PathBuf {

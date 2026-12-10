@@ -1,21 +1,26 @@
-//! Choose credentials before starting a local interactive App Server.
+//! Choose credentials before starting a local Codex session.
 
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use codex_app_server_protocol::GetAccountRateLimitsResponse;
+use codex_app_server_protocol::Model;
+use codex_app_server_protocol::ModelListResponse;
 use codex_config::config_toml::AccountRoutingToml;
+use codex_exec::Command as ExecCommand;
 use codex_login::account_routing::{
-    AccountIdentity, ThreadAccount, activate, lock_refresh, profile_home, thread_account,
+    AccountIdentity, ThreadAccount, activate, active_account, lock_refresh, profile_home,
+    thread_account,
 };
 use codex_login::{AuthCredentialsStoreMode, AuthKeyringBackendKind, load_auth_dot_json};
 use codex_protocol::ThreadId;
-use codex_tui::Cli as TuiCli;
-use serde::{Deserialize, de::DeserializeOwned};
+use codex_tui::{AccountRoutingFailure, Cli as TuiCli};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tempfile::NamedTempFile;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -23,6 +28,8 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 const PROFILE_ENV: &str = "CODEX_INTERNAL_ROUTED_ACCOUNT";
 pub(crate) const PICKER_RESULT_ENV: &str = "CODEX_INTERNAL_RESUME_PICKER_RESULT";
+pub(crate) const FAILOVER_OPTION: &str = "--internal-account-failover";
+const CONTINUE_PROMPT: &str = "Continue the interrupted task from the saved conversation. Review the work and tool results already recorded before taking further action.";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 
 #[derive(Debug, clap::Parser)]
@@ -47,7 +54,7 @@ enum Action {
 
 pub(crate) fn initialize_helper() -> Result<()> {
     if let Ok(alias) = std::env::var(PROFILE_ENV) {
-        activate(super::find_codex_home()?.to_path_buf(), &alias, None)?;
+        activate(super::find_codex_home()?.to_path_buf(), &alias, None, false)?;
     }
     Ok(())
 }
@@ -201,6 +208,16 @@ impl RoutingConfig {
             .max_by_key(|(prefix, _)| prefix.components().count())
             .map_or(self.accounts.as_slice(), |(_, accounts)| accounts)
     }
+
+    fn session_accounts(&self, cwd: &Path, session_cwd: &Path, cd: bool) -> Vec<String> {
+        let mut seen = HashSet::new();
+        self.accounts_for(session_cwd)
+            .iter()
+            .filter(|alias| !cd || self.accounts_for(cwd).contains(alias))
+            .filter(|alias| seen.insert(alias.as_str()))
+            .cloned()
+            .collect()
+    }
 }
 
 fn resolved_path(path: &Path) -> PathBuf {
@@ -227,56 +244,63 @@ struct ThreadRead {
     thread: LocalThread,
 }
 
-enum Target {
-    Fresh,
-    Resume(LocalThread),
-}
-
-async fn target(home: &Path, cwd: &Path, cli: &TuiCli) -> Result<Target> {
-    if !cli.resume_last && cli.resume_session_id.is_none() {
-        return Ok(Target::Fresh);
+async fn target(
+    home: &Path,
+    cwd: &Path,
+    session: Option<&str>,
+    last: bool,
+    all: bool,
+    include_exec: bool,
+    exec: bool,
+) -> Result<Option<LocalThread>> {
+    if !last && session.is_none() {
+        return Ok(None);
     }
     let mut rpc = Rpc::spawn(home, None, cwd)?;
     rpc.initialize().await?;
-    if let Some(id) = &cli.resume_session_id
+    if let Some(id) = session
         && ThreadId::from_string(id).is_ok()
     {
         let response: ThreadRead = rpc
             .request("thread/read", json!({"threadId": id}))
             .await
             .context("Could not load the session to select its account")?;
-        return Ok(Target::Resume(response.thread));
+        return Ok(Some(response.thread));
     }
     let mut cursor: Option<String> = None;
     loop {
-        let page: ThreadPage = rpc.request("thread/list", json!({
-            "sortKey": "updated_at",
-            "limit": 15,
-            "cursor": cursor,
-            "modelProviders": [],
-            "searchTerm": cli.resume_session_id,
-            "currentAccountOnly": false,
-            "cwd": if cli.resume_show_all || cli.resume_session_id.is_some() { None } else { Some(cwd) },
-            "sourceKinds": if cli.resume_include_non_interactive {
-                Some(vec!["cli", "vscode", "appServer", "exec"])
-            } else { None },
-        })).await?;
-        if let Some(name) = &cli.resume_session_id {
+        let page: ThreadPage = rpc
+            .request(
+                "thread/list",
+                json!({
+                    "sortKey": "updated_at",
+                    "limit": 15,
+                    "cursor": cursor,
+                    "modelProviders": if exec && last { vec!["openai"] } else { vec![] },
+                    "searchTerm": session,
+                    "currentAccountOnly": false,
+                    "cwd": if all || (!exec && session.is_some()) { None } else { Some(cwd) },
+                    "sourceKinds": if include_exec {
+                        Some(vec!["cli", "vscode", "appServer", "exec"])
+                    } else { None },
+                }),
+            )
+            .await?;
+        if let Some(name) = session {
             if let Some(thread) = page
                 .data
                 .into_iter()
                 .find(|thread| thread.name.as_deref() == Some(name))
             {
-                return Ok(Target::Resume(thread));
+                return Ok(Some(thread));
             }
             cursor = page.next_cursor;
-            ensure!(cursor.is_some(), "No local session with that name.");
+            if cursor.is_none() {
+                ensure!(exec, "No local session with that name.");
+                return Ok(None);
+            }
         } else {
-            return Ok(page
-                .data
-                .into_iter()
-                .next()
-                .map_or(Target::Fresh, Target::Resume));
+            return Ok(page.data.into_iter().next());
         }
     }
 }
@@ -435,6 +459,154 @@ pub(crate) enum Prepared {
     PickerClosed,
 }
 
+fn resolve_cwd(path: Option<&Path>) -> Result<PathBuf> {
+    let current = std::env::current_dir()?;
+    Ok(resolved_path(
+        &path.map_or(current.clone(), |path| current.join(path)),
+    ))
+}
+
+async fn probe_accounts(home: &Path, cwd: &Path, aliases: Vec<String>) -> Vec<Account> {
+    futures::future::join_all(aliases.into_iter().map(|alias| probe(home, cwd, alias))).await
+}
+
+async fn preferred_account<'a>(
+    home: &Path,
+    thread: &LocalThread,
+    accounts: &'a [Account],
+) -> Result<Option<&'a Account>> {
+    let previous = thread_account(home, ThreadId::from_string(&thread.id)?)?;
+    let expected = match previous.as_ref() {
+        Some(bound) => Some(bound.identity.clone()),
+        None => creator(thread).await,
+    };
+    let preferred = accounts.iter().find(|account| {
+        expected
+            .as_ref()
+            .is_some_and(|expected| account.identity.as_ref() == Some(expected))
+            && previous
+                .as_ref()
+                .is_none_or(|bound| bound.alias == account.alias)
+    });
+    Ok(preferred)
+}
+
+async fn select_account<'a>(
+    home: &Path,
+    thread: Option<&LocalThread>,
+    accounts: &'a [Account],
+) -> Result<Option<(&'a Account, AccountLease)>> {
+    private_dir(&home.join("account-routing"))?;
+    if let Some(thread) = thread
+        && let Some(account) = preferred_account(home, thread, accounts).await?
+        && matches!(account.status, Availability::Ready(_))
+    {
+        return Ok(Some((account, locked_lease(home, &account.alias)?)));
+    }
+    pick_new(home, accounts)
+}
+
+fn binding(home: &Path, account: &Account) -> Result<ThreadAccount> {
+    let identity = account
+        .identity
+        .clone()
+        .context("Selected account has no identity")?;
+    ensure!(
+        Some(&identity) == self::identity(home, &account.alias).as_ref(),
+        "Selected account changed during startup."
+    );
+    Ok(ThreadAccount {
+        alias: account.alias.clone(),
+        identity,
+    })
+}
+
+pub(crate) async fn prepare_exec(cli: &mut codex_exec::Cli) -> Result<Option<AccountLease>> {
+    if cli.remote.is_some()
+        || cli.remote_auth_token_env.is_some()
+        || cli.oss
+        || cli.ignore_user_config
+    {
+        return Ok(None);
+    }
+    if !chatgpt_routing_allowed() {
+        return Ok(None);
+    }
+    let home = super::find_codex_home()?;
+    let Some(config) = RoutingConfig::load(&home)? else {
+        return Ok(None);
+    };
+    if config.accounts.is_empty() && config.folders.is_empty() {
+        return Ok(None);
+    }
+    let cwd = resolve_cwd(cli.cwd.as_deref())?;
+    let thread = match &cli.command {
+        Some(ExecCommand::Resume(args)) => {
+            target(
+                &home,
+                &cwd,
+                args.session_id.as_deref(),
+                args.last,
+                args.all,
+                true,
+                true,
+            )
+            .await?
+        }
+        Some(ExecCommand::Fork(args)) => Some(
+            target(&home, &cwd, Some(&args.session_id), false, true, true, true)
+                .await?
+                .with_context(|| format!("Session not found: {}", args.session_id))?,
+        ),
+        _ => None,
+    };
+    if let Some(thread) = &thread {
+        match &mut cli.command {
+            Some(ExecCommand::Resume(args)) => {
+                args.session_id = Some(thread.id.clone());
+                args.last = false;
+            }
+            Some(ExecCommand::Fork(args)) => args.session_id = thread.id.clone(),
+            _ => {}
+        }
+    }
+    let session_cwd = thread.as_ref().map_or(cwd.as_path(), |thread| &thread.cwd);
+    if config.accounts_for(session_cwd).is_empty() {
+        return Ok(None);
+    }
+    let aliases = config.session_accounts(&cwd, session_cwd, cli.cwd.is_some());
+    ensure!(
+        !aliases.is_empty(),
+        "No account is enabled for both the session folder and the requested folder."
+    );
+    let probe_dir = if session_cwd.is_dir() {
+        session_cwd
+    } else {
+        &cwd
+    };
+    let accounts = probe_accounts(&home, probe_dir, aliases).await;
+    let selection = select_account(&home, thread.as_ref(), &accounts).await?;
+    let Some((account, lease)) = selection else {
+        print_accounts(&accounts);
+        bail!("No eligible Codex account has confirmed available usage.");
+    };
+    activate(
+        home.to_path_buf(),
+        &account.alias,
+        Some(binding(&home, account)?),
+        false,
+    )?;
+    eprintln!("Codex account: {}", account.alias);
+    Ok(Some(lease))
+}
+
+pub(crate) fn chatgpt_routing_allowed() -> bool {
+    codex_login::read_openai_api_key_from_env().is_none()
+        && codex_login::read_codex_access_token_from_env().is_none()
+        && std::env::var_os(codex_login::CODEX_API_KEY_ENV_VAR).is_none()
+        && !codex_login::is_workload_identity_selected()
+}
+
 pub(crate) async fn prepare(cli: &mut TuiCli, requested_account: Option<&str>) -> Result<Prepared> {
     let home = match super::find_codex_home() {
         Ok(home) => home,
@@ -458,56 +630,51 @@ pub(crate) async fn prepare(cli: &mut TuiCli, requested_account: Option<&str>) -
             NativeSelection::Closed => return Ok(Prepared::PickerClosed),
         }
     }
-    let current = std::env::current_dir()?;
-    let cwd = resolved_path(
-        &cli.cwd
-            .as_ref()
-            .map_or(current.clone(), |path| current.join(path)),
-    );
-    let thread = match target(&home, &cwd, cli).await? {
-        Target::Fresh => None,
-        Target::Resume(thread) => Some(thread),
-    };
+    let cwd = resolve_cwd(cli.cwd.as_deref())?;
+    let thread = target(
+        &home,
+        &cwd,
+        cli.resume_session_id.as_deref(),
+        cli.resume_last,
+        cli.resume_show_all,
+        cli.resume_include_non_interactive,
+        false,
+    )
+    .await?;
     let session_cwd = thread
         .as_ref()
         .map_or(cwd.as_path(), |thread| thread.cwd.as_path());
-    let mut aliases = config.accounts_for(session_cwd).to_vec();
     if let Some(alias) = requested_account {
         profile_home(&home, alias)?;
         ensure!(
-            aliases.iter().any(|candidate| candidate == alias),
+            config
+                .accounts_for(session_cwd)
+                .iter()
+                .any(|candidate| candidate == alias),
             "Account {alias} is not enabled for this folder."
         );
-        aliases.retain(|candidate| candidate == alias);
     }
-    if aliases.is_empty() {
+    if config.accounts_for(session_cwd).is_empty() {
         if let Some(thread) = thread {
             set_resume_target(cli, thread.id);
         }
         return Ok(Prepared::Default);
     }
-    if cli.cwd.is_some() {
-        aliases.retain(|alias| config.accounts_for(&cwd).contains(alias));
+    let mut aliases = config.session_accounts(&cwd, session_cwd, cli.cwd.is_some());
+    if let Some(alias) = requested_account {
+        aliases.retain(|candidate| candidate == alias);
     }
     ensure!(
         !aliases.is_empty(),
         "No account is enabled for both the session folder and the requested folder."
     );
-    let mut seen = std::collections::HashSet::new();
-    aliases.retain(|alias| seen.insert(alias.clone()));
+    let allow_failover = requested_account.is_none() && aliases.len() > 1;
     let probe_dir = if session_cwd.is_dir() {
         session_cwd
     } else {
         &cwd
     };
-    let accounts = futures::future::join_all(
-        aliases
-            .into_iter()
-            .map(|alias| probe(&home, probe_dir, alias)),
-    )
-    .await;
-    let home_state = home.join("account-routing");
-    private_dir(&home_state)?;
+    let accounts = probe_accounts(&home, probe_dir, aliases).await;
     let selection = if let Some(alias) = requested_account {
         let account = accounts
             .first()
@@ -517,80 +684,20 @@ pub(crate) async fn prepare(cli: &mut TuiCli, requested_account: Option<&str>) -
             "Account {alias} is {}.",
             status_label(&account.status)
         );
-        Some((account, locked_lease(&home, alias)?))
-    } else if let Some(thread) = &thread {
-        let id = ThreadId::from_string(&thread.id)?;
-        let previous = thread_account(&home, id)?;
-        let expected = match previous.as_ref() {
-            Some(bound) => Some(bound.identity.clone()),
-            None => creator(thread).await,
-        };
-        let preferred = accounts.iter().find(|account| {
-            expected
-                .as_ref()
-                .is_some_and(|expected| account.identity.as_ref() == Some(expected))
-                && previous
-                    .as_ref()
-                    .is_none_or(|bound| bound.alias == account.alias)
-        });
-        if let Some(preferred) =
-            preferred.filter(|account| matches!(account.status, Availability::Ready(_)))
-        {
-            Some((preferred, locked_lease(&home, &preferred.alias)?))
-        } else {
-            let reason = match (preferred, previous) {
-                (Some(account), _) => {
-                    format!("{} is {}", account.alias, status_label(&account.status))
-                }
-                (None, Some(bound)) => format!(
-                    "{} is unavailable or its login changed",
-                    terminal_label(&bound.alias)
-                ),
-                _ => "the session has no matching account".to_string(),
-            };
-            eprintln!("Choose an account to resume this session ({reason}).");
-            print_accounts(&accounts);
-            if !io::stdin().is_terminal() {
-                return Ok(Prepared::Cancel);
-            }
-            let answer = read_choice("Number or Enter to cancel: ")?;
-            let selected = option_index(&answer, accounts.len()).map(|index| &accounts[index]);
-            match selected {
-                Some(account) if matches!(account.status, Availability::Ready(_)) => {
-                    Some((account, locked_lease(&home, &account.alias)?))
-                }
-                Some(_) => {
-                    eprintln!("That account is unavailable.");
-                    None
-                }
-                None => None,
-            }
-        }
+        select_account(&home, None, &accounts).await?
     } else {
-        pick_new(&home, &accounts)?
+        select_account(&home, thread.as_ref(), &accounts).await?
     };
     let Some((account, lease)) = selection else {
-        if thread.is_none() {
-            eprintln!("No eligible Codex account has confirmed available usage.");
-            print_accounts(&accounts);
-        }
+        eprintln!("No eligible Codex account has confirmed available usage.");
+        print_accounts(&accounts);
         return Ok(Prepared::Cancel);
     };
-    let identity = account
-        .identity
-        .clone()
-        .context("Selected account has no identity")?;
-    ensure!(
-        Some(&identity) == self::identity(&home, &account.alias).as_ref(),
-        "Selected account changed during startup."
-    );
     activate(
         home.to_path_buf(),
         &account.alias,
-        Some(ThreadAccount {
-            alias: account.alias.clone(),
-            identity,
-        }),
+        Some(binding(&home, account)?),
+        allow_failover,
     )?;
     if let Some(thread) = thread {
         set_resume_target(cli, thread.id);
@@ -600,6 +707,168 @@ pub(crate) async fn prepare(cli: &mut TuiCli, requested_account: Option<&str>) -
     cli.no_daemon = true;
     eprintln!("Codex account: {}", account.alias);
     Ok(Prepared::Selected(lease))
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Continuation {
+    thread_id: ThreadId,
+    cwd: PathBuf,
+    account: ThreadAccount,
+    attempted: Vec<ThreadAccount>,
+    model: String,
+    reasoning_effort_override: Option<String>,
+}
+
+impl Continuation {
+    pub(crate) fn read(path: &Path) -> Result<Self> {
+        Ok(serde_json::from_reader(File::open(path)?)?)
+    }
+
+    pub(crate) fn prepare(&self, cli: &mut TuiCli) -> Result<AccountLease> {
+        let home = super::find_codex_home()?;
+        let config = RoutingConfig::load(&home)?.context("Account routing was disabled")?;
+        let launch_cwd = resolve_cwd(cli.cwd.as_deref())?;
+        let aliases = config.session_accounts(&launch_cwd, &self.cwd, cli.cwd.is_some());
+        let alias = &self.account.alias;
+        ensure!(
+            aliases.contains(alias),
+            "Account {alias} is no longer enabled for this session."
+        );
+        let lease = locked_lease(&home, alias)?;
+        ensure!(
+            identity(&home, alias).as_ref() == Some(&self.account.identity),
+            "The replacement account changed during startup."
+        );
+        let allow_failover = aliases.into_iter().any(|alias| {
+            alias != self.account.alias && !was_attempted(&self.attempted, &home, &alias)
+        });
+        activate(
+            home.to_path_buf(),
+            alias,
+            Some(self.account.clone()),
+            allow_failover,
+        )?;
+
+        set_resume_target(cli, self.thread_id.to_string());
+        cli.prompt = Some(CONTINUE_PROMPT.to_string());
+        cli.images.clear();
+        cli.worktree = false;
+        cli.no_daemon = true;
+        cli.model = Some(self.model.clone());
+        if let Some(override_value) = &self.reasoning_effort_override {
+            cli.config_overrides
+                .raw_overrides
+                .push(override_value.clone());
+        }
+        eprintln!(
+            "Codex account: {alias} (resuming with {})",
+            terminal_label(&self.model)
+        );
+        Ok(lease)
+    }
+}
+
+fn was_attempted(attempted: &[ThreadAccount], home: &Path, alias: &str) -> bool {
+    let identity = identity(home, alias);
+    attempted.iter().any(|account| {
+        account.alias == alias
+            || identity
+                .as_ref()
+                .is_some_and(|candidate| candidate.workspace == account.identity.workspace)
+    })
+}
+
+pub(crate) async fn continue_session(
+    cli: &TuiCli,
+    failure: &AccountRoutingFailure,
+    previous: Option<Continuation>,
+) -> Result<()> {
+    let home = super::find_codex_home()?;
+    let config = RoutingConfig::load(&home)?.context("Account routing was disabled")?;
+    let current = active_account().context("No routed account is active")?;
+    let mut attempted = previous.map_or_else(Vec::new, |launch| launch.attempted);
+    attempted.push(current.clone());
+    let launch_cwd = resolve_cwd(cli.cwd.as_deref())?;
+    let cwd = &failure.cwd;
+    let mut aliases = config.session_accounts(&launch_cwd, cwd, cli.cwd.is_some());
+    aliases.retain(|alias| !was_attempted(&attempted, &home, alias));
+    let mut accounts = probe_accounts(&home, cwd, aliases).await;
+    // Recheck identities after probing in case a named login changed during failover.
+    accounts.retain(|account| !was_attempted(&attempted, &home, &account.alias));
+    let Some((account, lease)) = pick_new(&home, &accounts)? else {
+        print_accounts(&accounts);
+        bail!("No other eligible Codex account has confirmed available usage.");
+    };
+    let account_binding = binding(&home, account)?;
+    let model = replacement_model(&home, cwd, &account.alias, &failure.model).await;
+    let reasoning_effort_override = model
+        .as_ref()
+        .map(|model| serde_json::to_string(&model.default_reasoning_effort))
+        .transpose()?
+        .map(|effort| format!("model_reasoning_effort={effort}"));
+    let launch = Continuation {
+        thread_id: failure.thread_id,
+        cwd: cwd.clone(),
+        account: account_binding,
+        attempted,
+        model: model.map_or_else(|| failure.model.clone(), |model| model.model),
+        reasoning_effort_override,
+    };
+    let mut handoff = NamedTempFile::new()?;
+    serde_json::to_writer(handoff.as_file_mut(), &launch)?;
+    handoff.as_file_mut().flush()?;
+    eprintln!(
+        "{} is unavailable. Resuming session {} with {}.",
+        current.alias, failure.thread_id, account.alias
+    );
+    // The new process takes its own lease and verifies the account identity before use.
+    drop(lease);
+    let status = executable(&home, None)?
+        .arg(FAILOVER_OPTION)
+        .arg(handoff.path())
+        .args(original_args())
+        .kill_on_drop(true)
+        .status()
+        .await?;
+    ensure!(
+        status.success(),
+        "The resumed Codex session exited with {status}."
+    );
+    Ok(())
+}
+
+fn original_args() -> impl Iterator<Item = std::ffi::OsString> {
+    let mut args = std::env::args_os().skip(1).peekable();
+    if args.peek().is_some_and(|arg| arg == FAILOVER_OPTION) {
+        args.next();
+        args.next();
+    }
+    args
+}
+
+async fn replacement_model(home: &Path, cwd: &Path, alias: &str, current: &str) -> Option<Model> {
+    let mut rpc = Rpc::spawn(home, Some(alias), cwd).ok()?;
+    let response = async {
+        rpc.initialize().await?;
+        rpc.request::<ModelListResponse>(
+            "model/list",
+            json!({"modelProvider": "openai", "includeHidden": false, "limit": 100}),
+        )
+        .await
+    }
+    .await;
+    let _refresh_lock = lock_refresh(profile_home(home, alias).ok()?).await.ok()?;
+    rpc.child.kill().await.ok()?;
+    let mut alternatives = response
+        .ok()?
+        .data
+        .into_iter()
+        .filter(|model| !model.hidden && model.model != current);
+    let first = alternatives.next()?;
+    if first.is_default {
+        return Some(first);
+    }
+    alternatives.find(|model| model.is_default).or(Some(first))
 }
 
 enum NativeSelection {
@@ -797,22 +1066,6 @@ fn print_accounts(accounts: &[Account]) {
             status_label(&account.status)
         );
     }
-}
-
-fn read_choice(prompt: &str) -> Result<String> {
-    eprint!("{prompt}");
-    io::stderr().flush()?;
-    let mut answer = String::new();
-    io::stdin().read_line(&mut answer)?;
-    Ok(answer.trim().to_owned())
-}
-
-fn option_index(answer: &str, len: usize) -> Option<usize> {
-    answer
-        .parse::<usize>()
-        .ok()?
-        .checked_sub(1)
-        .filter(|index| *index < len)
 }
 
 fn executable(home: &Path, alias: Option<&str>) -> Result<Command> {

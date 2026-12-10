@@ -478,6 +478,14 @@ impl ChatWidget {
     }
 
     pub(super) fn on_rate_limit_error(&mut self, error_kind: RateLimitErrorKind, message: String) {
+        // The launcher verified the selected account before opening this thread. A saved
+        // quota error belongs to a past turn and can be from a different account.
+        if self.thread_usage.replaying_turn_completion
+            && codex_login::account_routing::active_account_alias().is_some()
+        {
+            self.on_error(message);
+            return;
+        }
         self.invalidate_ordinary_usage_recovery();
         // on_error can drain queued input, before the asynchronous recovery read completes.
         self.input_queue.rate_limit_recovery_pending = self.has_chatgpt_account;

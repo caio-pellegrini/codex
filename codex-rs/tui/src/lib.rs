@@ -24,6 +24,7 @@ use crate::session_resume::read_session_cwd;
 use crate::session_resume::resolve_cwd_for_resume_or_fork;
 pub use crate::startup_error::LocalStateDbStartupError;
 use additional_dirs::add_dir_warning_message;
+pub use app::AccountRoutingFailure;
 use app::App;
 pub use app::AppExitInfo;
 pub use app::DisconnectInfo;

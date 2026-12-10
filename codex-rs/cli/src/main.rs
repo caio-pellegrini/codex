@@ -141,6 +141,9 @@ struct MultitoolCli {
     #[clap(flatten)]
     interactive: TuiCli,
 
+    #[arg(long, hide = true)]
+    internal_account_failover: Option<PathBuf>,
+
     #[clap(subcommand)]
     subcommand: Option<Subcommand>,
 }
@@ -793,6 +796,10 @@ fn handle_app_exit(
             eprintln!("ERROR: {message}");
             true
         }
+        ExitReason::AccountRoutingFailure(failure) => {
+            eprintln!("ERROR: {}", failure.message);
+            true
+        }
         ExitReason::UserRequested | ExitReason::TurnInterrupted => false,
     };
 
@@ -1093,6 +1100,7 @@ async fn dispatch_cli(
         feature_toggles,
         remote,
         mut interactive,
+        internal_account_failover,
         subcommand,
     } = config_override_args::try_parse_from(std::env::args_os())
         .unwrap_or_else(|error| error.exit());
@@ -1153,8 +1161,15 @@ async fn dispatch_cli(
     }
 
     let launch_tui = move |interactive, remote, auth_token_env, arg0_paths, account| async move {
-        let exit_info =
-            run_interactive_tui(interactive, remote, auth_token_env, arg0_paths, account).await?;
+        let exit_info = run_interactive_tui(
+            interactive,
+            remote,
+            auth_token_env,
+            arg0_paths,
+            account,
+            internal_account_failover,
+        )
+        .await?;
         handle_app_exit(exit_info, daemon_cli_executable.as_deref())
     };
     let open_agents_overview = matches!(&subcommand, Some(Subcommand::Agents(_)));
@@ -1249,6 +1264,7 @@ async fn dispatch_cli(
                 &mut exec_cli.config_overrides,
                 root_config_overrides.clone(),
             );
+            let _account_lease = account_routing::prepare_exec(&mut exec_cli).await?;
             // Keep the exec future out of the shared dispatcher's stack frame.
             Box::pin(codex_exec::run_main(exec_cli, arg0_paths.clone())).await?;
         }
@@ -2604,6 +2620,7 @@ async fn run_interactive_tui(
     remote_auth_token_env: Option<String>,
     arg0_paths: Arg0DispatchPaths,
     account: Option<String>,
+    continuation_path: Option<PathBuf>,
 ) -> std::io::Result<AppExitInfo> {
     if interactive.no_daemon && remote.is_some() {
         return Ok(AppExitInfo::fatal(
@@ -2648,7 +2665,8 @@ async fn run_interactive_tui(
             return Ok(AppExitInfo::fatal("stdout is not a terminal"));
         }
     }
-    if interactive.resume_picker
+    if continuation_path.is_none()
+        && interactive.resume_picker
         && remote_endpoint.is_none()
         && let Some(result) = std::env::var_os(account_routing::PICKER_RESULT_ENV)
     {
@@ -2665,16 +2683,30 @@ async fn run_interactive_tui(
         .await?;
         return Ok(exit);
     }
-    let _account_lease = if remote_endpoint.is_none()
+    let routed = remote_endpoint.is_none()
         && !interactive.agents_overview
         && !interactive.fork_picker
         && !interactive.fork_last
         && interactive.fork_session_id.is_none()
         && !interactive.oss
-        && codex_login::read_openai_api_key_from_env().is_none()
-        && codex_login::read_codex_access_token_from_env().is_none()
-        && !codex_login::is_workload_identity_selected()
-    {
+        && account_routing::chatgpt_routing_allowed();
+    let continuation = continuation_path
+        .as_deref()
+        .map(account_routing::Continuation::read)
+        .transpose()
+        .map_err(std::io::Error::other)?;
+    let account_lease = if let Some(continuation) = &continuation {
+        if !routed || account.is_some() {
+            return Ok(AppExitInfo::fatal(
+                "Account failover requires local ChatGPT authentication.",
+            ));
+        }
+        Some(
+            continuation
+                .prepare(&mut interactive)
+                .map_err(std::io::Error::other)?,
+        )
+    } else if routed {
         match account_routing::prepare(&mut interactive, account.as_deref()).await {
             Ok(account_routing::Prepared::Selected(lease)) => Some(lease),
             Ok(account_routing::Prepared::Default) => None,
@@ -2701,7 +2733,22 @@ async fn run_interactive_tui(
             remote_endpoint.clone(),
         )
     };
-    run_tui_with_recovery(start_tui, remote_auth_token_env.as_deref()).await
+    let mut exit = run_tui_with_recovery(start_tui, remote_auth_token_env.as_deref()).await?;
+    drop(account_lease);
+    if let ExitReason::AccountRoutingFailure(failure) = &exit.exit_reason {
+        eprintln!("{}", failure.message);
+        match Box::pin(account_routing::continue_session(
+            &interactive,
+            failure,
+            continuation,
+        ))
+        .await
+        {
+            Ok(()) => return Ok(AppExitInfo::user_requested(None)),
+            Err(error) => exit.exit_reason = ExitReason::Fatal(format!("{error:#}")),
+        }
+    }
+    Ok(exit)
 }
 
 async fn run_tui_with_recovery<F, Fut>(
@@ -2929,6 +2976,7 @@ mod tests {
             /*remote_auth_token_env*/ None,
             Arg0DispatchPaths::default(),
             /*account*/ None,
+            /*continuation_path*/ None,
         );
         let size = std::mem::size_of_val(&future);
 

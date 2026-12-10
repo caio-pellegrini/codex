@@ -2314,6 +2314,52 @@ impl App {
         }
         Ok(())
     }
+
+    pub(super) fn account_routing_failure(
+        &self,
+        event: &ThreadBufferedEvent,
+    ) -> Option<AccountRoutingFailure> {
+        use codex_app_server_protocol::CodexErrorInfo;
+
+        if !codex_login::account_routing::allows_failover()
+            || !matches!(self.app_server_target, AppServerTarget::Embedded)
+            || self.chat_widget.config_ref().model_provider_id != "openai"
+            || self.pending_shutdown_exit_thread_id.is_some()
+            || self.chat_widget.has_unsent_input()
+        {
+            return None;
+        }
+        let ThreadBufferedEvent::Notification(notification) = event else {
+            return None;
+        };
+        let ServerNotification::TurnCompleted(completed) = notification.as_ref() else {
+            return None;
+        };
+        let thread_id = self.primary_thread_id?;
+        let error = completed.turn.error.as_ref()?;
+        if self.active_thread_id != Some(thread_id)
+            || completed.thread_id != thread_id.to_string()
+            || completed.turn.status != codex_app_server_protocol::TurnStatus::Failed
+            || !matches!(
+                error.codex_error_info,
+                Some(CodexErrorInfo::UsageLimitExceeded | CodexErrorInfo::Unauthorized)
+            )
+            || self.chat_widget.last_turn_id() != Some(completed.turn.id.as_str())
+            || !self
+                .chat_widget
+                .rollout_path()
+                .as_deref()
+                .is_some_and(rollout_path_is_resumable)
+        {
+            return None;
+        }
+        Some(AccountRoutingFailure {
+            thread_id,
+            cwd: self.chat_widget.session_cwd().to_path_buf(),
+            model: self.chat_widget.current_model().to_string(),
+            message: error.message.clone(),
+        })
+    }
 }
 
 #[cfg(test)]

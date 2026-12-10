@@ -1278,6 +1278,11 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
     };
 
     let primary_thread_id = fallback_session_configured.thread_id;
+    if !config.ephemeral
+        && let Err(error) = codex_login::account_routing::record_thread_account(primary_thread_id)
+    {
+        tracing::warn!(%error, "Could not record the account for the exec session");
+    }
     if let Some(worktree) = managed_worktree.as_ref() {
         worktree
             .manager

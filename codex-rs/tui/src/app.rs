@@ -538,7 +538,16 @@ pub(crate) enum AppRunControl {
 pub enum ExitReason {
     UserRequested,
     TurnInterrupted,
+    AccountRoutingFailure(Box<AccountRoutingFailure>),
     Fatal(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct AccountRoutingFailure {
+    pub thread_id: ThreadId,
+    pub cwd: PathBuf,
+    pub model: String,
+    pub message: String,
 }
 
 fn resumable_thread(

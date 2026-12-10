@@ -112,7 +112,9 @@ impl AppExitInfo {
                 ExitReason::UserRequested => {
                     "Disconnected from this task. Any running work continues."
                 }
-                ExitReason::Fatal(_) => "Disconnected from this task. Work may still be running.",
+                ExitReason::Fatal(_) | ExitReason::AccountRoutingFailure(_) => {
+                    "Disconnected from this task. Work may still be running."
+                }
                 ExitReason::TurnInterrupted => {
                     "Disconnected from this task. The current turn was stopped."
                 }
