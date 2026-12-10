@@ -1850,11 +1850,11 @@ async fn request_chatgpt_token_refresh(
             }
             let status = rejection.status;
             // The IdP controls the response body and may echo credential material.
-            tracing::error!(%status, "Failed to refresh token");
             let code = rejection.detail.error_code();
             let is_invalid_grant_bad_request = status == StatusCode::BAD_REQUEST
                 && code.is_some_and(|code| code.eq_ignore_ascii_case("invalid_grant"));
             let failed = classify_refresh_token_failure(code, is_invalid_grant_bad_request);
+            tracing::error!(%status, reason = ?failed.reason, request_id = rejection.request_id.as_deref(), "Failed to refresh token");
             if status == StatusCode::UNAUTHORIZED
                 || failed.reason != RefreshTokenFailedReason::Other
                 || is_invalid_grant_bad_request

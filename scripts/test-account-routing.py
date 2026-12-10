@@ -29,6 +29,7 @@ class QuotaServer(http.server.ThreadingHTTPServer):
         self.limits = {"alpha": (60, 10), "beta": (10, 90)}
         self.failed = set()
         self.unauthorized = set()
+        self.rejected_access_tokens = set()
         self.calls = []
         self.inference_calls = []
         self.inference_failures = {}
@@ -39,6 +40,7 @@ class QuotaServer(http.server.ThreadingHTTPServer):
         self.refresh_release = threading.Event()
         self.refresh_delay = 0
         self.refresh_rejected = False
+        self.refresh_unavailable = set()
         super().__init__(("127.0.0.1", 0), Handler)
 
 
@@ -48,18 +50,30 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_args):
         pass
 
+    @property
+    def access_token(self):
+        return self.headers.get("Authorization", "").removeprefix("Bearer ")
+
+    def account_alias(self):
+        payload = self.access_token.split(".")[1]
+        claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+        return claims["https://api.openai.com/auth"]["chatgpt_user_id"].removeprefix("fake-user-")
+
     def do_GET(self):
         path = self.path.split("?", 1)[0]
         if path.endswith("/wham/usage"):
-            alias = self.headers.get("ChatGPT-Account-ID", "").removeprefix("fake-workspace-")
+            alias = self.account_alias()
             self.server.calls.append(alias)
+            if self.access_token in self.server.rejected_access_tokens:
+                return self.reply(401, {"detail": {"code": "token_revoked"}},
+                                  {"x-request-id": "req_0123456789abcdef"})
             if alias in self.server.unauthorized:
                 return self.reply(401, {"error": "synthetic unauthorized"})
             if alias not in self.server.limits or alias in self.server.failed:
                 return self.reply(503, {})
             short, long = self.server.limits[alias]
             self.reply(200, {
-                "account_id": f"fake-workspace-{alias}",
+                "account_id": self.headers.get("ChatGPT-Account-ID"),
                 "user_id": f"fake-user-{alias}",
                 "plan_type": "plus",
                 "rate_limit": {
@@ -92,6 +106,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         token = json.loads(body)["refresh_token"]
         self.server.refresh_calls.append(token)
         self.server.refresh_received.set()
+        if token in self.server.refresh_unavailable:
+            return self.reply(503, {})
         if self.server.refresh_rejected:
             return self.reply(401, {"error": {"code": "refresh_token_invalidated"}})
         if token != "fake-refresh-alpha" or len(self.server.refresh_calls) != 1:
@@ -99,12 +115,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.server.refresh_release.wait(timeout=8)
         time.sleep(self.server.refresh_delay)
         return self.reply(200, {
-            "access_token": synthetic_auth("alpha")["tokens"]["access_token"],
+            "access_token": synthetic_auth("alpha", expires_in=172800)["tokens"]["access_token"],
             "refresh_token": "fake-refresh-rotated",
         })
 
     def respond_to_inference(self, request):
-        alias = self.headers.get("ChatGPT-Account-ID", "").removeprefix("fake-workspace-")
+        alias = self.account_alias()
         self.server.inference_calls.append((alias, request))
         if alias in self.server.inference_failures:
             return self.reply(*self.server.inference_failures[alias])
@@ -146,10 +162,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
-def synthetic_auth(alias, expires_in=86400):
+def synthetic_auth(alias, expires_in=86400, workspace=None):
+    workspace_id = f"fake-workspace-{workspace or alias}"
     payload = {"https://api.openai.com/auth": {
         "chatgpt_user_id": f"fake-user-{alias}",
-        "chatgpt_account_id": f"fake-workspace-{alias}",
+        "chatgpt_account_id": workspace_id,
         "chatgpt_plan_type": "plus",
     }, "email": f"{alias}@example.invalid", "exp": int(time.time()) + expires_in}
     encoded = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
@@ -159,7 +176,7 @@ def synthetic_auth(alias, expires_in=86400):
             "id_token": f"e30.{encoded}.fake",
             "access_token": f"e30.{encoded}.fake",
             "refresh_token": f"fake-refresh-{alias}",
-            "account_id": f"fake-workspace-{alias}",
+            "account_id": workspace_id,
         },
         "last_refresh": datetime.datetime.now(datetime.timezone.utc).isoformat(),
     }
@@ -311,17 +328,19 @@ def smoke(binary, root, server, previous_binary=None):
     (profiles / "epsilon" / "auth.json").write_text(json.dumps(synthetic_auth("epsilon")))
     server.limits["beta"] = (10, 100)
     server.unauthorized.add("delta")
+    server.refresh_unavailable.add("fake-refresh-delta")
     before = (profiles / "delta" / "auth.json").read_bytes()
     statuses = list_accounts()
     assert statuses["alpha"] == "40% available in its tightest window", statuses
     assert statuses["beta"].startswith("at its usage limit"), statuses
-    assert statuses["delta"] == "usage unavailable (server rejected the credential)", statuses
+    assert statuses["delta"] == "usage unavailable (credential refresh temporarily unavailable)", statuses
     assert statuses["epsilon"] == "usage unavailable", statuses
     assert statuses["gamma"] == "signed out or needs a new login", statuses
     assert (profiles / "delta" / "auth.json").read_bytes() == before
     server.limits["beta"] = (10, 90)
     server.unauthorized.clear()
-    print("PASS account list reports live quota, rejected credentials, unavailable usage and missing sign-in", flush=True)
+    server.refresh_unavailable.clear()
+    print("PASS account list distinguishes unreachable refresh from missing sign-in", flush=True)
 
     with launch(binary, env, cwd) as terminal:
         terminal.expect("Codex account: alpha")
@@ -450,14 +469,16 @@ def smoke(binary, root, server, previous_binary=None):
     beta_auth = home / "account-routing" / "profiles" / "beta" / "auth.json"
     beta_before = beta_auth.read_bytes()
     server.unauthorized.add("beta")
+    server.refresh_unavailable.add("fake-refresh-beta")
     server.limits["alpha"] = (100, 100)
     with launch(binary, env, cwd, "resume", existing) as terminal:
         terminal.expect("No Codex account selected")
-        assert b"beta | usage unavailable (server rejected the credential)" in terminal.output, terminal.output
+        assert b"beta | usage unavailable (credential refresh temporarily unavailable)" in terminal.output, terminal.output
         assert b"needs a new login" not in terminal.output
     assert beta_auth.read_bytes() == beta_before
     server.unauthorized.clear()
-    print("PASS quota 401 leaves credentials alone and reports unavailable usage", flush=True)
+    server.refresh_unavailable.clear()
+    print("PASS temporary refresh failure preserves saved credentials", flush=True)
 
     logout = subprocess.run([binary, "accounts", "logout", "beta"], cwd=cwd, env=env,
                             text=True, capture_output=True, timeout=15)
@@ -484,6 +505,7 @@ def smoke(binary, root, server, previous_binary=None):
         assert json.loads(binding.read_text())["alias"] == "alpha"
     print("PASS legacy session with no account is assigned on first successful opening", flush=True)
 
+    verify_quota_refresh(binary, env, cwd, home, server)
     verify_refresh(binary, env, cwd, home, server)
 
     config.write_text(settings)
@@ -545,11 +567,18 @@ def verify_exec_and_failover(binary, env, cwd, nested, home, server):
         assert prompt in json.dumps(resumed_request), resumed_request
         assert resumed_request["model"] != failed_request["model"], resumed_request["model"]
 
-    verify_failover("WorkspaceFailoverFixture", (
-        429, {"error": {"type": "usage_limit_reached", "plan_type": "team"}},
-        {"x-codex-rate-limit-reached-type": "workspace_member_credits_depleted"},
-    ), "Your workspace is out of credits")
-    print("PASS workspace credit failure resumes the same thread with a different account and model", flush=True)
+    beta_auth = home / "account-routing" / "profiles" / "beta" / "auth.json"
+    original_beta_auth = beta_auth.read_bytes()
+    beta_auth.write_text(json.dumps(synthetic_auth("beta", workspace="alpha")))
+    try:
+        verify_failover("WorkspaceFailoverFixture", (
+            429, {"error": {"type": "usage_limit_reached", "plan_type": "team"}},
+            {"x-codex-rate-limit-reached-type": "workspace_member_credits_depleted"},
+        ), "Your workspace is out of credits")
+    finally:
+        beta_auth.write_bytes(original_beta_auth)
+    print("PASS workspace credit failure resumes the same thread with a different user in the same workspace and a new model",
+          flush=True)
 
     verify_failover("PersonalQuotaFailoverFixture", (
         429, {"error": {"type": "usage_limit_reached", "plan_type": "plus"}},
@@ -563,6 +592,52 @@ def verify_exec_and_failover(binary, env, cwd, nested, home, server):
     finally:
         server.refresh_rejected = False
     print("PASS an expired access token with rejected refresh switches accounts", flush=True)
+
+
+def verify_quota_refresh(binary, env, cwd, home, server):
+    alpha_auth = home / "account-routing" / "profiles" / "alpha" / "auth.json"
+    previous_auth = alpha_auth.read_bytes()
+    auth = synthetic_auth("alpha")
+    alpha_auth.write_text(json.dumps(auth))
+    server.rejected_access_tokens.add(auth["tokens"]["access_token"])
+    server.refresh_calls.clear()
+    server.refresh_received.clear()
+    server.refresh_release.clear()
+
+    try:
+        with launch(binary, env, cwd, "account", "alpha") as first:
+            assert server.refresh_received.wait(10)
+            with launch(binary, env, cwd, "account", "alpha") as second:
+                time.sleep(1)
+                server.refresh_release.set()
+                first.expect("Codex account: alpha")
+                second.expect("Codex account: alpha")
+        assert server.refresh_calls == ["fake-refresh-alpha"], server.refresh_calls
+        assert json.loads(alpha_auth.read_text())["tokens"]["refresh_token"] == "fake-refresh-rotated"
+        print("PASS quota 401 refreshes an unexpired access token once across concurrent launches", flush=True)
+
+        alpha_auth.write_text(json.dumps(auth))
+        server.refresh_calls.clear()
+        server.refresh_rejected = True
+        with launch(binary, env, cwd, "account", "alpha") as terminal:
+            terminal.expect("Account alpha is signed out or needs a new login")
+        assert server.refresh_calls == ["fake-refresh-alpha"], server.refresh_calls
+        assert json.loads(alpha_auth.read_text()) == auth
+        diagnostic_file = home / "account-routing" / "auth-diagnostics.jsonl"
+        assert diagnostic_file.stat().st_mode & 0o777 == 0o600
+        log = diagnostic_file.read_text()
+        record = json.loads(log.splitlines()[-1])
+        datetime.datetime.fromisoformat(record["timestamp"])
+        assert record["account"] == "alpha"
+        assert record["failure"] == {"code": "token_revoked", "recovery": "refresh_token_invalidated",
+                                     "requestId": "req_0123456789abcdef"}, record
+        assert auth["tokens"]["access_token"] not in log and "fake-refresh-" not in log
+        print("PASS permanent rejection logs safe diagnostic details and preserves credentials", flush=True)
+    finally:
+        alpha_auth.write_bytes(previous_auth)
+        server.rejected_access_tokens.clear()
+        server.refresh_rejected = False
+        server.refresh_release.clear()
 
 
 def verify_refresh(binary, env, cwd, home, server):
