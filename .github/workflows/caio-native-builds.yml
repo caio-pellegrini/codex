@@ -1,6 +1,13 @@
 name: Caio native builds
 
 on:
+  pull_request:
+    branches: [caio/main]
+    paths:
+      - ".github/workflows/caio-native-builds.yml"
+      - "codex-rs/**"
+      - "scripts/caio/**"
+      - "third_party/v8/**"
   workflow_dispatch:
     inputs:
       release_tag:
@@ -13,20 +20,26 @@ permissions:
 
 jobs:
   build:
-    if: github.repository == 'caio-pellegrini/codex'
+    if: >-
+      github.repository == 'caio-pellegrini/codex' &&
+      (github.event_name == 'workflow_dispatch' ||
+       github.event.pull_request.head.repo.full_name == github.repository)
     strategy:
       fail-fast: false
       matrix:
         include:
           - runner: macos-15
             target: aarch64-apple-darwin
+            build_jobs: 2
           - runner: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
+            build_jobs: 3
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - name: Install Linux libraries
         if: runner.os == 'Linux'
@@ -36,7 +49,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@d124f86f28ff42855784ff3319f48ac182c248f8 # 1.99.1
       - name: Build
         env:
-          CARGO_BUILD_JOBS: 2
+          CARGO_BUILD_JOBS: ${{ matrix.build_jobs }}
         run: scripts/caio/build "$RUNNER_TEMP/codex-caio"
       - name: Test
         env:
@@ -49,11 +62,16 @@ jobs:
           TARGET: ${{ matrix.target }}
           RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
+          set -euo pipefail
+          if [[ -z "$RELEASE_TAG" ]]; then
+            version=$(sed -nE 's/^version = "([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p' codex-rs/Cargo.toml)
+            RELEASE_TAG="caio-v${version}-r1"
+          fi
           output="$RUNNER_TEMP/dist"
           mkdir -p "$output"
           scripts/caio/package "$RELEASE_TAG" "$TARGET" \
             "$RUNNER_TEMP/codex-caio/target-$TARGET/$TARGET/release/codex" \
-            "$GITHUB_SHA" "$output" > "$output/SHA256SUMS-$TARGET"
+            "$(git rev-parse HEAD)" "$output" > "$output/SHA256SUMS-$TARGET"
       - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
           name: codex-${{ matrix.target }}
