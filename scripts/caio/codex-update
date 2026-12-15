@@ -7,6 +7,7 @@ import json
 import os
 import platform
 import re
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -195,8 +196,9 @@ def main():
     link = args.bin_dir.absolute() / "codex"
     original = link.with_name("codex-original")
     if args.command == "status":
-        for name in (link, original):
-            print(f"{name.name}: {name.resolve() if name.exists() else 'indisponível'}")
+        active = link.resolve() if link.exists() else shutil.which("codex")
+        print(f"codex: {active or 'indisponível'}")
+        print(f"codex-original: {original.resolve() if original.exists() else 'indisponível'}")
         return
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (root / ".lock").open("a") as lock:
