@@ -15,7 +15,8 @@ pub(super) fn check(
     auth_manager: &AuthManager,
     thread: &StoredThread,
 ) -> Result<(), JSONRPCErrorError> {
-    if !features.enabled(Feature::CliResumeAccountCheck)
+    if (!features.enabled(Feature::CliResumeAccountCheck)
+        && !codex_login::local_accounts::is_selected())
         || !matches!(client_name, Some("codex-tui" | "codex_exec"))
         || thread.rollout_path.is_none()
         || (thread.creator_user_id.is_none() && thread.creator_account_id.is_none())

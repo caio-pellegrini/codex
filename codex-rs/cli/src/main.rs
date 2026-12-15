@@ -63,6 +63,7 @@ mod exec_args_tests;
 #[cfg(test)]
 #[path = "exec_server_args_tests.rs"]
 mod exec_server_args_tests;
+mod local_accounts;
 mod marketplace_cmd;
 mod mcp_cmd;
 mod mcp_login;
@@ -134,6 +135,14 @@ struct MultitoolCli {
 
     #[clap(flatten)]
     interactive: TuiCli,
+
+    /// Use a named local ChatGPT account for this invocation.
+    #[arg(long, value_name = "ALIAS", conflicts_with = "list_accounts")]
+    account: Option<String>,
+
+    /// List the named profiles enabled for the current directory.
+    #[arg(long)]
+    list_accounts: bool,
 
     #[clap(subcommand)]
     subcommand: Option<Subcommand>,
@@ -1068,13 +1077,88 @@ fn ssh_stdout() -> anyhow::Result<tokio::fs::File> {
     Ok(tokio::fs::File::from_std(stdout.as_file()?))
 }
 
+fn configure_named_account(cli: &mut MultitoolCli, alias: String) -> anyhow::Result<()> {
+    let root = &cli.interactive;
+    anyhow::ensure!(
+        cli.remote.remote.is_none()
+            && cli.remote.remote_auth_token_env.is_none()
+            && !root.cloud.enabled
+            && root.cloud.environment.is_none()
+            && !root.oss,
+        "Named accounts support local ChatGPT sessions.",
+    );
+    let (cwd, login, session) = match &cli.subcommand {
+        None => (None, false, true),
+        Some(Subcommand::Resume(command)) => {
+            let options = &command.config_overrides.0;
+            anyhow::ensure!(
+                command.remote.remote.is_none()
+                    && command.remote.remote_auth_token_env.is_none()
+                    && !options.cloud.enabled
+                    && options.cloud.environment.is_none()
+                    && !options.oss,
+                "Named accounts support local ChatGPT sessions.",
+            );
+            (options.cwd.as_deref(), false, true)
+        }
+        Some(Subcommand::Fork(command)) => {
+            let options = &command.config_overrides.0;
+            anyhow::ensure!(
+                command.remote.remote.is_none()
+                    && command.remote.remote_auth_token_env.is_none()
+                    && !options.cloud.enabled
+                    && options.cloud.environment.is_none()
+                    && !options.oss,
+                "Named accounts support local ChatGPT sessions.",
+            );
+            (options.cwd.as_deref(), false, true)
+        }
+        Some(Subcommand::Exec(command)) => {
+            anyhow::ensure!(
+                command.remote.is_none()
+                    && command.remote_auth_token_env.is_none()
+                    && !command.cloud.enabled
+                    && command.cloud.environment.is_none()
+                    && !command.shared.oss
+                    && !command.ignore_user_config,
+                "Named accounts require local ChatGPT sessions and the user config.",
+            );
+            (command.shared.cwd.as_deref(), false, true)
+        }
+        Some(Subcommand::Login(command)) => {
+            anyhow::ensure!(
+                !command.with_api_key
+                    && !command.with_access_token
+                    && command.api_key.is_none()
+                    && command.issuer_base_url.is_none()
+                    && command.client_id.is_none(),
+                "Named accounts use the official ChatGPT login.",
+            );
+            (None, command.action.is_none(), false)
+        }
+        Some(Subcommand::Logout(_)) => (None, false, false),
+        _ => anyhow::bail!(
+            "--account supports login, logout, interactive sessions, resume, fork, and exec."
+        ),
+    };
+    local_accounts::select(
+        find_codex_home()?.into_path_buf(),
+        &alias,
+        cwd.or(root.cwd.as_deref()),
+        login,
+        session,
+    )?;
+    cli.interactive.no_daemon |= session;
+    Ok(())
+}
+
 async fn dispatch_cli(
     arg0_paths: Arg0DispatchPaths,
     remote_control_disabled: bool,
     resume_token: Option<String>,
 ) -> anyhow::Result<Option<impl Future<Output = anyhow::Result<()>>>> {
-    let mut cli = config_override_args::try_parse_from(std::env::args_os())
-        .unwrap_or_else(|error| error.exit());
+    let args = local_accounts::normalize_args(std::env::args_os().collect());
+    let mut cli = config_override_args::try_parse_from(args).unwrap_or_else(|error| error.exit());
     if (cli.interactive.cloud.enabled || cli.interactive.cloud.environment.is_some())
         && !matches!(
             cli.subcommand,
@@ -1096,9 +1180,22 @@ async fn dispatch_cli(
                 .map_err(anyhow::Error::msg)?;
     }
     config_override_args::expand_flags(&mut cli)?;
+    if cli.list_accounts {
+        anyhow::ensure!(
+            cli.subcommand.is_none(),
+            "--list-accounts does not take a command"
+        );
+        local_accounts::list(find_codex_home()?.as_path(), cli.interactive.cwd.as_deref())?;
+        return Ok(None);
+    }
+    if let Some(alias) = cli.account.take() {
+        configure_named_account(&mut cli, alias)?;
+    }
     let MultitoolCli {
         config_overrides: mut root_config_overrides,
         feature_toggles: _,
+        account: _,
+        list_accounts: _,
         remote,
         mut interactive,
         subcommand,
