@@ -388,7 +388,10 @@ pub(super) async fn run_main_inner(
             err
         }
     })?;
-    let resolution = if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+    let resolution = if cli.resume_picker_result.is_none()
+        && std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal()
+    {
         codex_cloud_config::ensure_config_server_login(
             embedded_network_policy.bind_bootstrap_auth(bootstrap_auth_config(
                 &codex_home,

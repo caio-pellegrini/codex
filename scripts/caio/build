@@ -126,4 +126,10 @@ PYCODE
 cd "$source/codex-rs"
 toolchain=$(sed -nE 's/^channel = "([^"]+)".*/\1/p' rust-toolchain.toml)
 cargo "+$toolchain" build --locked --release --target "$target" --bin codex --jobs "${CARGO_BUILD_JOBS:-4}"
-"$CARGO_TARGET_DIR/$target/release/codex" --version
+binary="$CARGO_TARGET_DIR/$target/release/codex"
+if [[ "$target" == aarch64-apple-darwin && -n "${CODEX_CODESIGN_IDENTITY:-}" ]]; then
+  # A stable identity keeps macOS keychain "Always Allow" grants valid across builds.
+  codesign --force --sign "$CODEX_CODESIGN_IDENTITY" --identifier com.caio.codex "$binary"
+  codesign --verify --strict "$binary"
+fi
+"$binary" --version

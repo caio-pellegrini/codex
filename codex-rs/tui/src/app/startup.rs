@@ -59,6 +59,11 @@ fn spawn_startup_thread_start(
             if let Some(worktree) = worktree.as_ref() {
                 worktree.bind(started.session.thread_id)?;
             }
+            if let Err(error) =
+                codex_login::account_routing::record_thread_account(started.session.thread_id)
+            {
+                tracing::warn!(%error, "Could not record the account for the new thread");
+            }
             Ok(started)
         });
         app_event_tx.send(AppEvent::StartupThreadStarted {
@@ -911,7 +916,14 @@ impl App {
                     )
                     .await;
                     match startup_try!(resumed) {
-                        SessionStartOutcome::Started(started) => Some(*started),
+                        SessionStartOutcome::Started(started) => {
+                            if let Err(error) = codex_login::account_routing::record_thread_account(
+                                started.session.thread_id,
+                            ) {
+                                tracing::warn!(%error, "Could not record the account for the resumed thread");
+                            }
+                            Some(*started)
+                        }
                         SessionStartOutcome::CommandCenter => None,
                         SessionStartOutcome::Exit => {
                             return Ok(
@@ -1861,12 +1873,17 @@ See the Codex keymap documentation for supported actions and examples."
                         waiting_for_initial_session_configured,
                         has_queued_thread_events
                     ) && !has_pending_app_events && !app.reconnect.offline => {
-                        if let Some(event) = app.pop_active_thread_event()
-                            && let Err(err) = app.handle_active_thread_event(tui, backends.session_at_mut(displayed_session), event).await
-                        {
-                            break Err(err);
+                        if let Some(event) = app.pop_active_thread_event() {
+                            if let Some(failure) = app.account_routing_failure(&event) {
+                                AppRunControl::Exit(ExitReason::AccountRoutingFailure(Box::new(failure)))
+                            } else if let Err(err) = app.handle_active_thread_event(tui, backends.session_at_mut(displayed_session), event).await {
+                                break Err(err);
+                            } else {
+                                AppRunControl::Continue
+                            }
+                        } else {
+                            AppRunControl::Continue
                         }
-                        AppRunControl::Continue
                     }
                     event = tui_events.next_event(draw_only), if can_read_terminal
                         && (app.reconnect.offline || !block_terminal_input_for_pending_startup_events) => {

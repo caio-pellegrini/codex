@@ -15,8 +15,10 @@ pub(super) fn check(
     auth_manager: &AuthManager,
     thread: &StoredThread,
 ) -> Result<(), JSONRPCErrorError> {
-    if (!features.enabled(Feature::CliResumeAccountCheck)
-        && !codex_login::local_accounts::is_selected())
+    // Local account routing resumes the user's own rollouts with whichever routed account
+    // the launcher selected, so the creator-account gate does not apply there.
+    if codex_login::account_routing::is_active()
+        || !features.enabled(Feature::CliResumeAccountCheck)
         || !matches!(client_name, Some("codex-tui" | "codex_exec"))
         || thread.rollout_path.is_none()
         || (thread.creator_user_id.is_none() && thread.creator_account_id.is_none())
@@ -27,11 +29,6 @@ pub(super) fn check(
         .auth_cached()
         .filter(CodexAuth::is_chatgpt_auth)
     else {
-        if codex_login::local_accounts::is_selected() {
-            return Err(invalid_request(
-                "Sign in to the selected ChatGPT account to resume this thread.",
-            ));
-        }
         // API keys and other auth modes do not identify a comparable ChatGPT account.
         return Ok(());
     };
