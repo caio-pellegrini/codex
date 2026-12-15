@@ -140,7 +140,7 @@ impl App {
                             })
                         })
                 }
-                ExitReason::Fatal(_) => true,
+                ExitReason::Fatal(_) | ExitReason::AccountRoutingFailure(_) => true,
                 ExitReason::TurnInterrupted => false,
             };
             let stop_hint = turn_may_be_running.then(|| {

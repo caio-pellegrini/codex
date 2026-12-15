@@ -2515,7 +2515,7 @@ impl App {
         };
         let thread_id = self.primary_thread_id?;
         let error = completed.turn.error.as_ref()?;
-        if self.active_thread_id != Some(thread_id)
+        if self.active_thread_id() != Some(thread_id)
             || completed.thread_id != thread_id.to_string()
             || completed.turn.status != codex_app_server_protocol::TurnStatus::Failed
             || !matches!(
