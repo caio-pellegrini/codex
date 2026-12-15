@@ -57,6 +57,8 @@ python3 scripts/caio/test-distribution.py
 python3 scripts/caio/test-candidate.py /caminho/do/candidato/bin/codex
 ```
 
+No Mac, defina `CODEX_CODESIGN_IDENTITY` com o nome ou o SHA-1 de um certificado local de assinatura de código (por exemplo, `Codex Caio Local Signing`, nas Chaves de login). O build assina o executável com o identificador fixo `com.caio.codex`. Com a mesma identidade em todos os builds, a autorização "Permitir Sempre" das Chaves continua valendo após atualizações e rollbacks. Sem a variável, o binário fica com assinatura ad-hoc e o macOS volta a pedir a senha a cada build novo.
+
 O script de build usa o commit local, verifica os SHA-256 do V8 e monta uma árvore de compilação separada para os ajustes do Cargo exigidos pela tag. Para testar migração, rode o teste com `--previous-binary` apontando para o 0.175.0 personalizado. Use `--rtk` para exercitar o hook nativo com um comando sintético. Verifique também a configuração local com `rtk init --show --codex`. Se a versão instalada só oferecer instruções, valide uma versão do RTK com `rtk hook codex` em ambiente isolado antes de configurar o hook da máquina.
 
 Empacote o binário em cada arquitetura usando os recursos da mesma release oficial. O script confere o SHA-256 do pacote upstream e imprime a linha de checksum do novo arquivo. Use um diretório de saída vazio.
