@@ -5604,6 +5604,14 @@ impl ThreadRequestProcessor {
                 /*include_history*/ false,
             )
             .await?;
+        if codex_login::local_accounts::is_selected() {
+            thread_resume_account::check(
+                &self.config.features,
+                app_server_client_name.as_deref(),
+                &self.auth_manager,
+                &source_thread,
+            )?;
+        }
         let loaded_parent = self
             .thread_manager
             .get_thread(source_thread.thread_id)

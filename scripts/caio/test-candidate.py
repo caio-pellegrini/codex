@@ -21,6 +21,8 @@ class Backend(http.server.ThreadingHTTPServer):
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
     def log_message(self, *_args):
         pass
 
@@ -29,6 +31,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
+        self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(data)
 
@@ -112,6 +115,7 @@ def run_fixture(binary, root, server, previous=None):
         f'openai_base_url = "{base}/v1"\n'
         'cli_auth_credentials_store = "file"\n'
         'check_for_update_on_startup = false\n'
+        'model = "gpt-5.2"\n'
         'approval_policy = "never"\n'
         '[features]\nenable_request_compression = false\n'
         f'[projects.{json.dumps(str(cwd))}]\ntrust_level = "trusted"\n'
@@ -177,8 +181,9 @@ def run_fixture(binary, root, server, previous=None):
     assert "Continue same session" in json.dumps(server.calls[-1][1])
     assert all(account == "workspace-alpha" for account, _ in server.calls)
     count = len(server.calls)
-    denied = run("--account", "beta", "exec", *flags, "resume", thread, "Wrong account", success=False)
-    assert "different ChatGPT account or workspace" in denied.stderr + denied.stdout
+    for action in ("resume", "fork"):
+        denied = run("--account", "beta", "exec", *flags, action, thread, "Wrong account", success=False)
+        assert "different ChatGPT account or workspace" in denied.stderr + denied.stdout
     assert len(server.calls) == count
     print("PASS retomada pelo ID e --last com a conta original", flush=True)
 
