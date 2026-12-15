@@ -70,6 +70,6 @@ scripts/caio/package "$tag" x86_64-unknown-linux-gnu /caminho/do/binario-linux "
 
 Valide os dois pacotes no Mac e nos dois Ubuntu antes de publicar. Reúna os dois arquivos `.tar.gz` e uma cópia de `scripts/caio/codex-update` no diretório de release. Gere `SHA256SUMS` com `shasum -a 256 codex-*.tar.gz codex-update > SHA256SUMS`. Anexe os quatro arquivos ao GitHub Releases, com a tag apontando para o commit efetivamente testado. Mantenha os artefatos fora do Git.
 
-O workflow `Caio native builds` usa runners padrão do GitHub nos dois sistemas. Ele roda em PRs deste repositório que alteram o código ou o processo de build e também aceita execução manual. Ele compila, testa e prepara os pacotes com permissões de leitura. A validação nas três máquinas e a publicação ficam sob controle do mantenedor.
+O workflow `Caio native builds` usa runners padrão do GitHub nos dois sistemas. Ele roda quando uma branch `caio/upgrade-*` recebe mudanças no código ou no processo de build e também aceita execução manual. Ele compila, testa e prepara os pacotes com permissões de leitura. A validação nas três máquinas e a publicação ficam sob controle do mantenedor.
 
 A manutenção migrou para este repositório. Os patches 0.172.0 do repositório anterior ficam como referência histórica para arquivamento após a conclusão da migração.
