@@ -1,4 +1,7 @@
+Para o Codex personalizado, consulte o [guia de instalação, atualização e rollback](SETUP.md).
+
 <p align="center"><strong>Codex CLI</strong> is a coding agent from OpenAI that runs locally on your computer.
+
 <p align="center">
   <img src="https://github.com/openai/codex/blob/main/.github/codex-cli-splash.png" alt="Codex CLI splash" width="80%" />
 </p>
@@ -8,14 +11,6 @@ If you want Codex in your code editor (VS Code, Cursor, Windsurf), <a href="http
 </br>If you are looking for the <em>cloud-based agent</em> from OpenAI, <strong>Codex Web</strong>, go to <a href="https://chatgpt.com/codex">chatgpt.com/codex</a>.</p>
 
 ---
-
-## Fork de Caio
-
-Este fork usa como base o Codex CLI 0.175.0. O `codex resume` abre o seletor visual com o histórico local das contas que compartilham o mesmo `CODEX_HOME`. A seleção de contas é opcional e usa os limites disponíveis entre os perfis habilitados. Use `codex account <apelido>` para escolher uma conta ao iniciar uma conversa.
-
-O [guia do fork](SETUP.md) explica como instalar o CLI, conectar contas e o que muda em relação à versão oficial. A seção Quickstart abaixo apresenta os instaladores oficiais.
-
-A branch `caio/main` recebe as personalizações. Para atualizar a base, adicione o remoto oficial com `git remote add upstream https://github.com/openai/codex.git` se ele ainda não existir. Busque a versão desejada com `git fetch upstream tag rust-v<VERSÃO>`, integre a tag em uma branch de trabalho criada a partir de `caio/main` e rode o build e os testes do guia.
 
 ## Quickstart
 

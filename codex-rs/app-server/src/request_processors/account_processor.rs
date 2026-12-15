@@ -14,7 +14,6 @@ use codex_app_server_protocol::DesktopOnboardingEntrypoint;
 use codex_app_server_protocol::GetAccountRateLimitsParams;
 use codex_core::McpRefreshReason;
 use codex_login::LoginOnboardingEntrypoint;
-use codex_login::auth::RefreshTokenFailedReason;
 use codex_login::login_with_bedrock_access_keys;
 use codex_mcp::ema_auth_scope;
 use codex_model_provider::is_supported_amazon_bedrock_region;
@@ -90,70 +89,6 @@ enum RefreshTokenRequestOutcome {
     NotAttemptedOrSucceeded,
     FailedTransiently,
     FailedPermanently,
-}
-
-async fn read_account_quota(
-    client: &BackendClient,
-    use_reserve: bool,
-) -> anyhow::Result<codex_backend_client::RateLimitsWithResetCredits> {
-    if use_reserve {
-        client.get_rate_limits_with_luna_reserve().await
-    } else {
-        client.get_rate_limits_with_reset_credits().await
-    }
-}
-
-fn quota_credential_rejection(
-    error: &anyhow::Error,
-) -> Option<&codex_backend_client::RequestError> {
-    error
-        .downcast_ref::<codex_backend_client::RequestError>()
-        .filter(|error| error.is_unauthorized())
-}
-
-fn quota_credential_error(
-    rejection: &codex_backend_client::RequestError,
-    state: &str,
-) -> JSONRPCErrorError {
-    use codex_backend_client::RequestError;
-
-    let mut error = internal_error("The usage service rejected the credential.");
-    if let RequestError::UnexpectedStatus {
-        body,
-        identity_error_code,
-        request_id,
-        ..
-    } = rejection
-    {
-        let body = serde_json::from_str::<serde_json::Value>(body).ok();
-        let code = identity_error_code.as_deref().or_else(|| {
-            let body = body.as_ref()?;
-            ["/detail/code", "/error/code", "/code"]
-                .iter()
-                .find_map(|path| body.pointer(path)?.as_str())
-        });
-        let code = match code {
-            Some("token_revoked") => "token_revoked",
-            Some("token_expired") => "token_expired",
-            Some("token_invalidated") => "token_invalidated",
-            Some("invalid_token") => "invalid_token",
-            _ => "unauthorized",
-        };
-        // Only persist recognized correlation-ID formats, never arbitrary headers or bodies.
-        let request_id = request_id.as_deref().filter(|id| {
-            uuid::Uuid::parse_str(id).is_ok()
-                || id.strip_prefix("req_").is_some_and(|suffix| {
-                    (8..=64).contains(&suffix.len())
-                        && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
-                })
-        });
-        error.data = Some(
-            serde_json::json!({"quotaCredentialRejected": true, "credentialDiagnostic": {
-                "code": code, "recovery": state, "requestId": request_id,
-            }}),
-        );
-    }
-    error
 }
 
 enum CloudLoginProvider {
@@ -1327,83 +1262,29 @@ impl AccountRequestProcessor {
             ));
         }
 
-        if codex_login::account_routing::is_active()
-            && self
-                .auth_manager
-                .refresh_failure_for_auth(&auth)
-                .is_some_and(|failure| {
-                    matches!(
-                        failure.reason,
-                        RefreshTokenFailedReason::Expired
-                            | RefreshTokenFailedReason::Exhausted
-                            | RefreshTokenFailedReason::Revoked
-                    )
-                })
-        {
-            return Err(invalid_request(
-                "chatgpt authentication required to read rate limits",
-            ));
-        }
-
         let client = self
             .backend_client_for_config(&config, &auth, http_client_factory)
             .await?;
 
-        let use_reserve = params.supports_luna_reserve
-            && auth.auth_mode() == codex_protocol::auth::AuthMode::Chatgpt
-            && !auth.is_fedramp_account();
-        let (mut response, mut detailed_rate_limit_reset_credits) =
-            tokio::join!(read_account_quota(&client, use_reserve), async {
-                if params.exclude_reset_credit_details {
-                    None
-                } else {
-                    Self::detailed_rate_limit_reset_credits(&client).await
-                }
-            },);
-        if codex_login::account_routing::is_active()
-            && let Err(error) = &response
-            && let Some(rejection) = quota_credential_rejection(error)
-        {
-            // The profile lock and guarded reload reuse any refresh already saved by
-            // another Codex process before attempting another OAuth exchange.
-            if let Err(error) = self.auth_manager.refresh_token_if_unchanged(&auth).await {
-                let state = match error.failed_reason() {
-                    Some(RefreshTokenFailedReason::Expired) => "refresh_token_expired",
-                    Some(RefreshTokenFailedReason::Exhausted) => "refresh_token_reused",
-                    Some(RefreshTokenFailedReason::Revoked) => "refresh_token_invalidated",
-                    Some(RefreshTokenFailedReason::Other) => "refresh_rejected",
-                    _ => "refresh_unavailable",
-                };
-                return Err(quota_credential_error(rejection, state));
-            }
-            let Some((refreshed, factory)) = self
-                .auth_manager
-                .auth_with_http_client_factory()
-                .await
-                .filter(|(refreshed, _)| {
-                    refreshed.get_account_id() == auth.get_account_id()
-                        && refreshed.get_chatgpt_user_id() == auth.get_chatgpt_user_id()
-                })
-            else {
-                return Err(quota_credential_error(rejection, "refresh_rejected"));
-            };
-            let client = self
-                .backend_client_for_config(&config, &refreshed, factory)
-                .await?;
-            response = read_account_quota(&client, use_reserve).await;
-            if response.is_ok() && !params.exclude_reset_credit_details {
-                detailed_rate_limit_reset_credits =
-                    Self::detailed_rate_limit_reset_credits(&client).await;
-            }
-        }
-        let response = response.map_err(|err| {
-            if codex_login::account_routing::is_active()
-                && let Some(rejection) = quota_credential_rejection(&err)
+        let usage_request = async {
+            if params.supports_luna_reserve
+                && auth.auth_mode() == codex_protocol::auth::AuthMode::Chatgpt
+                && !auth.is_fedramp_account()
             {
-                return quota_credential_error(rejection, "still_rejected");
+                client.get_rate_limits_with_luna_reserve().await
+            } else {
+                client.get_rate_limits_with_reset_credits().await
             }
-            internal_error(format!("failed to fetch codex rate limits: {err}"))
-        })?;
+        };
+        let (response, detailed_rate_limit_reset_credits) = tokio::join!(usage_request, async {
+            if params.exclude_reset_credit_details {
+                None
+            } else {
+                Self::detailed_rate_limit_reset_credits(&client).await
+            }
+        },);
+        let response = response
+            .map_err(|err| internal_error(format!("failed to fetch codex rate limits: {err}")))?;
         if response.rate_limits.is_empty() {
             return Err(internal_error(
                 "failed to fetch codex rate limits: no snapshots returned",
@@ -1776,9 +1657,13 @@ pub(crate) async fn logout_configured_account(
     // process can commit after deletion but before the account is removed.
     let enterprise_guard =
         if let Some((credential_name, issuer, keyring_backend)) = enterprise_grant {
-            EnterpriseOAuthCredentialGuard::acquire(&credential_name, &issuer, keyring_backend)
-                .await
-                .map(Some)
+            EnterpriseOAuthCredentialGuard::acquire_for_logout(
+                &credential_name,
+                &issuer,
+                config.mcp_oauth_credentials_store_mode,
+                keyring_backend,
+            )
+            .await
         } else {
             Ok(None)
         };
@@ -1903,7 +1788,6 @@ mod tests {
                 content_type: "application/json".to_string(),
                 body: "{}".to_string(),
                 identity_error_code: None,
-                request_id: None,
             };
             assert_eq!(workspace_messages_feature_disabled(&err), expected);
         }

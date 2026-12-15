@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::num::NonZeroUsize;
 use std::path::Path;
+use std::path::PathBuf;
 
 use crate::HooksToml;
 use crate::browser_use::BrowserUseConfigToml;
@@ -171,20 +172,21 @@ pub struct RolloutTraceToml {
     pub max_bytes: Option<u64>,
 }
 
-/// Base config deserialized from ~/.codex/config.toml.
-#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, JsonSchema)]
-#[serde(default, deny_unknown_fields)]
+/// Named ChatGPT accounts available for explicit local selection.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq, JsonSchema)]
+#[schemars(deny_unknown_fields)]
 pub struct AccountRoutingToml {
-    /// Account aliases available unless a folder has its own list.
+    #[serde(default)]
     pub accounts: Vec<String>,
-    /// Account aliases allowed under each configured absolute folder.
-    pub folders: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub folders: BTreeMap<PathBuf, Vec<String>>,
 }
 
+/// Base config deserialized from ~/.codex/config.toml.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ConfigToml {
-    /// Opt-in local routing for interactive ChatGPT accounts. Only the user file is consulted.
+    /// Named ChatGPT accounts available for explicit local selection.
     pub account_routing: Option<AccountRoutingToml>,
 
     /// Optional override of model selection.
@@ -325,11 +327,12 @@ pub struct ConfigToml {
     #[serde(default)]
     pub mcp_enterprise_managed_auth: Option<McpEnterpriseManagedAuthConfig>,
 
-    /// Preferred backend for storing MCP OAuth credentials.
+    /// Local MCP OAuth credential storage policy.
     /// keyring: Use an OS-specific keyring service.
     ///          https://github.com/openai/codex/blob/main/codex-rs/rmcp-client/src/oauth.rs#L2
     /// file: Use a file in the Codex home directory.
     /// auto (default): Use the OS-specific keyring service if available, otherwise use a file.
+    /// disabled: Skip local credential reads, writes, deletes, and OAuth login.
     #[serde(default)]
     pub mcp_oauth_credentials_store: Option<OAuthCredentialsStoreMode>,
 

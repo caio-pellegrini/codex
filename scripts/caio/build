@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+# Build the customized executable using the V8 assets pinned by Codex.
+set -euo pipefail
+root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+work=${1:?Usage: scripts/caio/build absolute-build-directory}
+case "$work" in /*) ;; *) echo "Use an absolute build directory." >&2; exit 2 ;; esac
+
+case "$(uname -s):$(uname -m)" in
+  Darwin:arm64) target=aarch64-apple-darwin ;;
+  Linux:x86_64) target=x86_64-unknown-linux-gnu ;;
+  *) echo "Unsupported build platform." >&2; exit 2 ;;
+esac
+
+mkdir -p "$work"
+df -h "$work"
+assets="$work/v8-$target"
+mkdir -p "$assets"
+version=$(python3 "$root/.github/scripts/rusty_v8_bazel.py" resolved-v8-crate-version)
+stem="rusty_v8_ptrcomp_sandbox_release_$target"
+archive="lib$stem.a.gz"
+binding="src_binding_ptrcomp_sandbox_release_$target.rs"
+manifest="$stem.sha256"
+pinned="$root/third_party/v8/rusty_v8_${version//./_}_release_manifests.sha256"
+
+(
+  cd "$assets"
+  for name in "$manifest" "$archive" "$binding"; do
+    if [[ ! -f "$name" ]]; then
+      url="https://github.com/openai/codex/releases/download/rusty-v8-v$version/$name"
+      curl --fail --silent --show-error --location --retry 3 "$url?cache_bust=$(date +%s)" -o "$name.part"
+      mv "$name.part" "$name"
+    fi
+  done
+  python3 - "$pinned" "$manifest" "$archive" "$binding" <<'PY'
+import hashlib
+from pathlib import Path
+import sys
+
+pinned, manifest, archive, binding = map(Path, sys.argv[1:])
+
+def checksums(path):
+    return {name: digest for digest, name in (line.split() for line in path.read_text().splitlines() if line.strip())}
+
+def verify(path, expected):
+    with path.open("rb") as stream:
+        actual = hashlib.file_digest(stream, "sha256").hexdigest()
+    if actual != expected:
+        raise SystemExit(f"SHA-256 mismatch: {path}")
+
+verify(manifest, checksums(pinned)[manifest.name])
+expected = checksums(manifest)
+for path in (archive, binding):
+    verify(path, expected[path.name])
+PY
+)
+export RUSTY_V8_ARCHIVE="$assets/$archive"
+export RUSTY_V8_SRC_BINDING_PATH="$assets/$binding"
+export CARGO_TARGET_DIR="$work/target-$target"
+export CARGO_INCREMENTAL=0
+export CARGO_NET_GIT_FETCH_WITH_CLI=true
+export CARGO_PROFILE_RELEASE_LTO=off
+export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+export CARGO_PROFILE_RELEASE_OPT_LEVEL=1
+export CARGO_PROFILE_RELEASE_DEBUG=0
+export CARGO_PROFILE_RELEASE_STRIP=symbols
+
+if [[ "$target" == aarch64-apple-darwin ]]; then
+  # Keep developer home paths out of panic locations and other embedded paths.
+  remap=$(printf '%s\037%s' "--remap-path-prefix=$HOME=/codex-build-home" "--remap-path-prefix=$work=/codex-build")
+  export CARGO_ENCODED_RUSTFLAGS="$remap"
+  export CFLAGS="${CFLAGS:+$CFLAGS }-ffile-prefix-map=$HOME=/codex-build-home"
+  export CXXFLAGS="${CXXFLAGS:+$CXXFLAGS }-ffile-prefix-map=$HOME=/codex-build-home"
+fi
+
+# Link prebuilt V8. Use its exact Git tree without fetching Chromium submodules.
+# Cargo's path override changes only the v8 source line in the scratch lockfile.
+v8="$work/v8-source-$version"
+pin=$(sed -nE 's/^v8 = \{ git = "https:\/\/github.com\/openai-oss-forks\/rusty_v8.git", rev = "([0-9a-f]{40})" \}/\1/p' "$root/codex-rs/Cargo.toml")
+[[ "$pin" =~ ^[0-9a-f]{40}$ ]]
+if [[ ! -d "$v8/.git" ]]; then
+  git init -q "$v8"
+fi
+if ! git -C "$v8" cat-file -e "$pin^{commit}" 2>/dev/null; then
+  git -C "$v8" fetch --no-recurse-submodules --depth 1 https://github.com/openai-oss-forks/rusty_v8.git "$pin"
+fi
+git -C "$v8" -c advice.detachedHead=false checkout --detach --no-recurse-submodules "$pin"
+
+source="$work/source-$target"
+mkdir -p "$source"
+if [[ -e "$root/.git" ]]; then
+  STABLE_GIT_COMMIT=$(git -C "$root" rev-parse HEAD)
+  git -C "$root" archive --format=tar "$STABLE_GIT_COMMIT" | tar -xf - -C "$source"
+else
+  STABLE_GIT_COMMIT=${CODEX_SOURCE_COMMIT:?Set CODEX_SOURCE_COMMIT to the commit exported into the source directory.}
+  (cd "$root" && tar -cf - .) | tar -xf - -C "$source"
+fi
+[[ "$STABLE_GIT_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+export STABLE_GIT_COMMIT
+python3 - "$source/codex-rs" "$pin" "$v8" <<'PYCODE'
+import json
+from pathlib import Path
+import re
+import sys
+
+workspace, pin, v8 = sys.argv[1:]
+manifest = Path(workspace, "Cargo.toml")
+lockfile = Path(workspace, "Cargo.lock")
+pattern = r'^v8 = \{ git = "https://github\.com/openai-oss-forks/rusty_v8\.git", rev = "' + pin + r'" \}$'
+text, count = re.subn(pattern, "v8 = { path = " + json.dumps(v8) + " }", manifest.read_text(), flags=re.M)
+if count != 1:
+    raise SystemExit("Unexpected V8 pin in Cargo.toml")
+manifest.write_text(text)
+pattern = r'(\[\[package\]\]\nname = "v8"\nversion = "[^"]+"\n)source = "git\+https://github\.com/openai-oss-forks/rusty_v8\.git\?rev=' + pin + "#" + pin + r'"\n'
+text, count = re.subn(pattern, r"\1", lockfile.read_text())
+if count != 1:
+    raise SystemExit("Unexpected V8 pin in Cargo.lock")
+# Release tags set the workspace version but leave workspace packages at 0.0.0.
+version = re.search(r'^version = "([0-9]+\.[0-9]+\.[0-9]+)"$', manifest.read_text(), re.M)[1]
+entries = text.split("[[package]]")
+for index, entry in enumerate(entries):
+    if '\nsource = ' not in entry and '\nversion = "0.0.0"\n' in entry:
+        entries[index] = entry.replace('\nversion = "0.0.0"\n', f'\nversion = "{version}"\n', 1)
+lockfile.write_text("[[package]]".join(entries))
+PYCODE
+
+cd "$source/codex-rs"
+toolchain=$(sed -nE 's/^channel = "([^"]+)".*/\1/p' rust-toolchain.toml)
+cargo "+$toolchain" build --locked --release --target "$target" --bin codex --jobs "${CARGO_BUILD_JOBS:-4}"
+"$CARGO_TARGET_DIR/$target/release/codex" --version

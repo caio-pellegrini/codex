@@ -1,0 +1,76 @@
+name: Caio native builds
+
+on:
+  push:
+    branches: ["caio/upgrade-*"]
+    paths:
+      - ".github/workflows/caio-native-builds.yml"
+      - "codex-rs/**"
+      - "scripts/caio/**"
+      - "third_party/v8/**"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Package tag (caio-vVERSION-rN)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.repository == 'caio-pellegrini/codex'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            build_jobs: 2
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            build_jobs: 3
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Install Linux libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libcap-dev libasound2-dev libssl-dev clang lld
+      - uses: dtolnay/rust-toolchain@d124f86f28ff42855784ff3319f48ac182c248f8 # 1.99.1
+      - name: Build
+        env:
+          CARGO_BUILD_JOBS: ${{ matrix.build_jobs }}
+        run: scripts/caio/build "$RUNNER_TEMP/codex-caio"
+      - name: Test
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          python3 scripts/caio/test-distribution.py
+          python3 scripts/caio/test-candidate.py "$RUNNER_TEMP/codex-caio/target-$TARGET/$TARGET/release/codex"
+      - name: Package
+        env:
+          TARGET: ${{ matrix.target }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$RELEASE_TAG" ]]; then
+            version=$(sed -nE 's/^version = "([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p' codex-rs/Cargo.toml)
+            RELEASE_TAG="caio-v${version}-r1"
+          fi
+          output="$RUNNER_TEMP/dist"
+          mkdir -p "$output"
+          scripts/caio/package "$RELEASE_TAG" "$TARGET" \
+            "$RUNNER_TEMP/codex-caio/target-$TARGET/$TARGET/release/codex" \
+            "$(git rev-parse HEAD)" "$output" > "$output/SHA256SUMS-$TARGET"
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: codex-${{ matrix.target }}
+          path: ${{ runner.temp }}/dist/
+          if-no-files-found: error
+          retention-days: 7

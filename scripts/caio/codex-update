@@ -1,0 +1,235 @@
+#!/usr/bin/env python3
+"""Install a verified Caio Codex package and switch the user symlink on request."""
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+from pathlib import Path, PurePosixPath
+
+REPO = "caio-pellegrini/codex"
+TAG = re.compile(r"caio-v(\d+\.\d+\.\d+)-r[1-9]\d*")
+TARGETS = {
+    ("Darwin", "arm64"): "aarch64-apple-darwin",
+    ("Linux", "x86_64"): "x86_64-unknown-linux-gnu",
+}
+PACKAGE_ROOTS = {"bin", "codex-path", "codex-resources", "codex-package.json", "codex-build.json"}
+
+
+def version_for(tag):
+    match = TAG.fullmatch(tag)
+    if not match:
+        raise ValueError(f"Tag inválida: {tag}")
+    return match[1]
+
+
+def sha256(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def verify_asset(directory, name):
+    lines = (directory / "SHA256SUMS").read_text(encoding="ascii").splitlines()
+    matches = [line[:64] for line in lines if line[64:] == "  " + name]
+    if len(matches) != 1 or not re.fullmatch("[0-9a-f]{64}", matches[0]):
+        raise ValueError(f"Checksum SHA-256 ausente ou ambíguo: {name}")
+    if sha256(directory / name) != matches[0]:
+        raise ValueError(f"Checksum SHA-256 inválido: {name}")
+
+
+def curl(url, *options):
+    return subprocess.check_output(
+        ["curl", "-q", "--fail", "--silent", "--show-error", "--location",
+         "--proto", "=https", "--max-time", "300", *options, url],
+        text=True,
+    )
+
+
+def release_tag(tag):
+    if tag is None:
+        release = json.loads(curl(f"https://api.github.com/repos/{REPO}/releases/latest"))
+        if release["draft"] or release["prerelease"]:
+            raise ValueError("A release padrão precisa estar publicada como estável.")
+        tag = release["tag_name"]
+    version_for(tag)
+    return tag
+
+
+def extract_archive(archive, destination):
+    with tarfile.open(archive, "r:gz") as bundle:
+        names = set()
+        for member in bundle:
+            path = PurePosixPath(member.name)
+            if not path.parts or path.is_absolute() or ".." in path.parts or path.parts[0] not in PACKAGE_ROOTS:
+                raise ValueError(f"Caminho inesperado no pacote: {member.name}")
+            if path in names or not (member.isfile() or member.isdir()):
+                raise ValueError(f"Entrada inválida no pacote: {member.name}")
+            names.add(path)
+        bundle.extractall(destination, filter="data")
+
+
+def check_executable(path, version=None):
+    result = subprocess.run(
+        [str(path), "--version"], check=True, capture_output=True, text=True, timeout=15
+    ).stdout.strip()
+    if not result.startswith("codex-cli ") or version and result != f"codex-cli {version}":
+        raise ValueError(f"Versão inesperada em {path}: {result}")
+    return result
+
+
+def verify_package(package, tag, target):
+    build = json.loads((package / "codex-build.json").read_text())
+    manifest = json.loads((package / "codex-package.json").read_text())
+    version = version_for(tag)
+    if build["tag"] != tag or not re.fullmatch("[0-9a-f]{40}", build["commit"]):
+        raise ValueError("A identificação do build não corresponde à release.")
+    if manifest["version"] != version or manifest["target"] != target:
+        raise ValueError("O pacote não corresponde à versão ou arquitetura esperada.")
+    executable = package / "bin" / "codex"
+    if sha256(executable) != build["binary_sha256"]:
+        raise ValueError(f"Checksum inválido no executável instalado: {executable}")
+    check_executable(executable, version)
+    return executable
+
+
+def stage(root, tag, target, local_assets):
+    destination = root / "versions" / tag
+    if destination.is_dir():
+        return verify_package(destination, tag, target)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    name = f"codex-{tag}-{target}.tar.gz"
+    with tempfile.TemporaryDirectory(prefix=".stage-", dir=destination.parent) as temporary:
+        workspace = Path(temporary)
+        assets = local_assets or workspace
+        if local_assets is None:
+            base_url = f"https://github.com/{REPO}/releases/download/{tag}"
+            for filename in (name, "SHA256SUMS"):
+                curl(f"{base_url}/{filename}", "--output", str(assets / filename))
+        verify_asset(assets, name)
+        package = workspace / "package"
+        package.mkdir()
+        extract_archive(assets / name, package)
+        verify_package(package, tag, target)
+        package.rename(destination)
+    return destination / "bin" / "codex"
+
+
+def read_state(path):
+    return json.loads(path.read_text()) if path.exists() else {}
+
+
+def save_state(path, state):
+    with tempfile.TemporaryDirectory(prefix=".state-", dir=path.parent) as temporary:
+        source = Path(temporary) / "history.json"
+        source.write_text(json.dumps(state, indent=2) + "\n")
+        source.chmod(0o600)
+        source.replace(path)
+
+
+def switch_link(link, target):
+    link.parent.mkdir(parents=True, exist_ok=True)
+    if link.exists() and not link.is_symlink():
+        raise ValueError(f"Preserve o arquivo existente em {link}.")
+    if target is None:
+        link.unlink(missing_ok=True)
+        return
+    with tempfile.TemporaryDirectory(prefix=".codex-link-", dir=link.parent) as temporary:
+        new_link = Path(temporary) / "entry"
+        new_link.symlink_to(target)
+        new_link.replace(link)
+
+
+def activate(root, link, original, executable):
+    if not original.exists():
+        raise ValueError("Configure antes a alternativa com codex-update original CAMINHO.")
+    if link.exists() and not link.is_symlink():
+        raise ValueError(f"Preserve o arquivo existente em {link}.")
+    active = str(link.resolve()) if link.is_symlink() else None
+    if active == str(executable):
+        return
+    history_path = root / "history.json"
+    history = read_state(history_path)
+    history[str(executable)] = active
+    save_state(history_path, history)
+    switch_link(link, executable)
+
+
+def rollback(root, link, original):
+    if not link.is_symlink():
+        raise ValueError("O comando codex atual não é um link.")
+    active = str(link.resolve())
+    history = read_state(root / "history.json")
+    if active not in history:
+        raise ValueError("O codex ativo não foi instalado por este atualizador.")
+    previous = Path(history[active]) if history[active] else None
+    check_executable(previous or original)
+    switch_link(link, previous)
+    print(previous or original)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", type=Path, default=Path.home() / ".local/lib/codex-caio")
+    parser.add_argument("--bin-dir", type=Path, default=Path.home() / ".local/bin")
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name in ("stage", "update"):
+        command = commands.add_parser(name)
+        command.add_argument("tag", nargs="?")
+        command.add_argument("--from-dir", type=Path)
+    commands.add_parser("activate").add_argument("tag")
+    commands.add_parser("original").add_argument("executable", type=Path)
+    commands.add_parser("rollback")
+    commands.add_parser("status")
+    args = parser.parse_args()
+
+    target = TARGETS.get((platform.system(), platform.machine()))
+    if target is None:
+        parser.error("Plataforma sem binário compatível.")
+    root = args.root.resolve()
+    link = args.bin_dir.absolute() / "codex"
+    original = link.with_name("codex-original")
+    if args.command == "status":
+        active = link.resolve() if link.exists() else shutil.which("codex")
+        print(f"codex: {active or 'indisponível'}")
+        print(f"codex-original: {original.resolve() if original.exists() else 'indisponível'}")
+        return
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (root / ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if args.command == "original":
+            executable = args.executable.absolute()
+            if executable.resolve() == link.resolve() or (root / "versions") in executable.resolve().parents:
+                raise ValueError("Informe o caminho da instalação oficial.")
+            check_executable(executable)
+            if original.exists() or original.is_symlink():
+                if original.resolve() != executable.resolve():
+                    raise ValueError("Já existe um codex-original. Preserve a alternativa instalada.")
+            else:
+                switch_link(original, executable)
+            print(original)
+        elif args.command == "rollback":
+            rollback(root, link, original)
+        else:
+            tag = release_tag(args.tag)
+            if args.command == "activate":
+                executable = verify_package(root / "versions" / tag, tag, target)
+            else:
+                executable = stage(root, tag, target, args.from_dir)
+            if args.command in ("activate", "update"):
+                activate(root, link, original, executable)
+            print(executable)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (KeyError, OSError, ValueError, subprocess.SubprocessError, tarfile.TarError) as exc:
+        print(f"codex-update: {exc}", file=sys.stderr)
+        sys.exit(1)

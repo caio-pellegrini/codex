@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+"""Assemble a distribution from the customized binary and verified upstream resources."""
+import argparse
+import hashlib
+import json
+import re
+import shutil
+import subprocess
+import tarfile
+import tempfile
+from pathlib import Path
+
+REPO = "openai/codex"
+OFFICIAL_TARGETS = {
+    "aarch64-apple-darwin": "aarch64-apple-darwin",
+    "x86_64-unknown-linux-gnu": "x86_64-unknown-linux-musl",
+}
+PACKAGE_ROOTS = {"bin", "codex-path", "codex-resources", "codex-package.json"}
+
+
+def sha256(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def official_package(version, target, directory):
+    asset = f"codex-package-{OFFICIAL_TARGETS[target]}.tar.gz"
+    release = f"rust-v{version}"
+    response = subprocess.check_output(
+        ["curl", "-q", "-fsSL", "--proto", "=https", f"https://api.github.com/repos/{REPO}/releases/tags/{release}"], text=True
+    )
+    metadata = next(item for item in json.loads(response)["assets"] if item["name"] == asset)
+    archive = directory / asset
+    if not archive.exists():
+        subprocess.run(
+            ["curl", "-q", "-fsSL", "--proto", "=https", "--output", str(archive),
+             f"https://github.com/{REPO}/releases/download/{release}/{asset}"],
+            check=True,
+        )
+    digest = sha256(archive)
+    if metadata["digest"] != f"sha256:{digest}":
+        raise SystemExit(f"Checksum upstream inválido: {asset}")
+    return archive, digest
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("tag")
+    parser.add_argument("target", choices=OFFICIAL_TARGETS)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("commit")
+    parser.add_argument("destination", type=Path)
+    parser.add_argument("--cache", type=Path)
+    args = parser.parse_args()
+    match = re.fullmatch(r"caio-v(\d+\.\d+\.\d+)-r[1-9]\d*", args.tag)
+    if not match or not re.fullmatch(r"[0-9a-f]{40}", args.commit):
+        parser.error("Informe a tag caio-vVERSÃO-rN e o SHA completo do commit compilado.")
+    version = match[1]
+    binary = args.binary.resolve(strict=True)
+    if str(Path.home()).encode() in binary.read_bytes():
+        parser.error("O executável contém caminho do perfil local. Recompile com scripts/caio/build.")
+    actual = subprocess.check_output([str(binary), "--version"], text=True).strip()
+    if actual != f"codex-cli {version}":
+        parser.error(f"Versão do executável inesperada: {actual}")
+
+    args.destination.mkdir(parents=True, exist_ok=True)
+    destination = args.destination / f"codex-{args.tag}-{args.target}.tar.gz"
+    if destination.exists():
+        parser.error(f"Já existe um pacote em {destination}.")
+    with tempfile.TemporaryDirectory(prefix=".assemble-", dir=args.destination) as temporary:
+        workspace = Path(temporary)
+        package = workspace / "package"
+        package.mkdir()
+        cache = args.cache or workspace
+        cache.mkdir(parents=True, exist_ok=True)
+        archive, digest = official_package(version, args.target, cache)
+        with tarfile.open(archive, "r:gz") as upstream:
+            for member in upstream.getmembers():
+                if Path(member.name).parts[0] not in PACKAGE_ROOTS:
+                    raise ValueError(f"Entrada inesperada no pacote upstream: {member.name}")
+            upstream.extractall(package, filter="data")
+        manifest_path = package / "codex-package.json"
+        manifest = json.loads(manifest_path.read_text())
+        if manifest["version"] != version or manifest["target"] != OFFICIAL_TARGETS[args.target]:
+            raise ValueError("O manifesto upstream não corresponde ao pacote esperado.")
+        manifest["target"] = args.target
+        manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
+        shutil.copy2(binary, package / "bin/codex")
+        (package / "codex-build.json").write_text(json.dumps({
+            "tag": args.tag,
+            "commit": args.commit,
+            "binary_sha256": sha256(binary),
+            "upstream_package_sha256": digest,
+        }, indent=2) + "\n")
+        output = workspace / destination.name
+        with tarfile.open(output, "w:gz", compresslevel=6) as bundle:
+            for entry in sorted(package.iterdir()):
+                bundle.add(entry, arcname=entry.name)
+        output.rename(destination)
+    print(f"{sha256(destination)}  {destination.name}")
+
+
+if __name__ == "__main__":
+    main()

@@ -1212,11 +1212,16 @@ pub async fn login_with_access_token(
     )
 }
 
+#[derive(Debug, Error)]
+#[error("{0}")]
+struct WorkspaceDenied(String);
+
 fn ensure_auth_workspace_allowed(
     expected_workspace_ids: Option<&[String]>,
     account_id: &str,
 ) -> std::io::Result<()> {
     crate::server::ensure_workspace_account_allowed(expected_workspace_ids, account_id)
+        .map_err(WorkspaceDenied)
         .map_err(|message| std::io::Error::new(std::io::ErrorKind::PermissionDenied, message))
 }
 
@@ -1350,10 +1355,24 @@ impl AuthConfig {
 
     /// Applies the mode filter to the selected source before hydrating its credentials.
     /// A disallowed stored login or `CODEX_ACCESS_TOKEN` returns no credentials.
-    pub async fn load_auth_with_modes(
+    pub fn load_auth_with_modes(
         &self,
         enable_codex_api_key_env: bool,
         allowed_auth_modes: Option<&[AuthMode]>,
+    ) -> impl std::future::Future<Output = std::io::Result<Option<CodexAuth>>> + Send {
+        self.load_auth_with_cached_auth(
+            enable_codex_api_key_env,
+            allowed_auth_modes,
+            /*cached_auth*/ None,
+        )
+    }
+
+    /// Reloads the selected source, reusing hydrated metadata only for an unchanged credential.
+    pub async fn load_auth_with_cached_auth(
+        &self,
+        enable_codex_api_key_env: bool,
+        allowed_auth_modes: Option<&[AuthMode]>,
+        cached_auth: Option<&CodexAuth>,
     ) -> std::io::Result<Option<CodexAuth>> {
         let allowed_login_methods = self.allowed_login_methods();
         let workspaces = self.effective_chatgpt_workspaces();
@@ -1369,18 +1388,29 @@ impl AuthConfig {
             self.keyring_backend_kind,
             agent_identity_authapi_base_url.as_deref(),
             &self.auth_route_config,
-            /*cached_auth*/ None,
+            cached_auth,
             allowed_auth_modes,
         )
-        .await?;
-        Ok(auth.filter(|auth| self.allows_auth(auth)))
+        .await;
+        if cached_auth.is_some()
+            && let Err(error) = &auth
+            && let Some(cause) = error.get_ref()
+            && cause.is::<WorkspaceDenied>()
+        {
+            return Ok(None);
+        }
+        Ok(auth?.filter(|auth| self.allows_auth(auth)))
     }
 
     fn allowed_login_methods(&self) -> Vec<ForcedLoginMethod> {
-        self.managed_auth_policy.allowed_login_methods(
+        let mut methods = self.managed_auth_policy.allowed_login_methods(
             self.forced_login_method,
             self.forced_chatgpt_workspace_id.as_deref(),
-        )
+        );
+        if crate::local_accounts::is_selected() {
+            methods.retain(|method| *method == ForcedLoginMethod::Chatgpt);
+        }
+        methods
     }
 }
 
@@ -1850,11 +1880,11 @@ async fn request_chatgpt_token_refresh(
             }
             let status = rejection.status;
             // The IdP controls the response body and may echo credential material.
+            tracing::error!(%status, "Failed to refresh token");
             let code = rejection.detail.error_code();
             let is_invalid_grant_bad_request = status == StatusCode::BAD_REQUEST
                 && code.is_some_and(|code| code.eq_ignore_ascii_case("invalid_grant"));
             let failed = classify_refresh_token_failure(code, is_invalid_grant_bad_request);
-            tracing::error!(%status, reason = ?failed.reason, request_id = rejection.request_id.as_deref(), "Failed to refresh token");
             if status == StatusCode::UNAUTHORIZED
                 || failed.reason != RefreshTokenFailedReason::Other
                 || is_invalid_grant_bad_request
@@ -3837,38 +3867,6 @@ impl AuthManager {
         tokens: TokenData,
         reason: RefreshReason,
     ) -> Result<(), RefreshTokenError> {
-        let storage = Arc::clone(auth.storage());
-        let profile_lock = if let Some(profile) = storage
-            .persistent_home()
-            .filter(|profile| crate::account_routing::is_routed_storage(profile))
-        {
-            let lock = crate::account_routing::lock_refresh(profile.to_path_buf()).await?;
-            let stored = load_stored_auth(Arc::clone(&storage))
-                .await?
-                .filter(|stored| stored.resolved_mode() == AuthMode::Chatgpt)
-                .and_then(|stored| stored.tokens)
-                .filter(|stored| same_login_for_persistence(&tokens, stored))
-                .ok_or_else(|| {
-                    std::io::Error::other("Account credentials changed before refresh.")
-                })?;
-            if stored.refresh_token != tokens.refresh_token
-                || stored.access_token != tokens.access_token
-            {
-                return match self
-                    .reload_if_account_id_matches(tokens.account_id.as_deref())
-                    .await?
-                {
-                    ReloadOutcome::ReloadedChanged | ReloadOutcome::ReloadedNoChange => Ok(()),
-                    ReloadOutcome::Skipped => Err(std::io::Error::other(
-                        "Could not reload refreshed account credentials.",
-                    )
-                    .into()),
-                };
-            }
-            Some(lock)
-        } else {
-            None
-        };
         let endpoint = refresh_token_endpoint(tokens.oauth_provenance.as_ref());
         let client_id = tokens
             .oauth_provenance
@@ -3880,16 +3878,12 @@ impl AuthManager {
             .lock()
             .map_err(|_| std::io::Error::other("Refresh progress is unavailable."))?
             .replace(tokens.clone());
-        let routed = profile_lock.is_some();
-        let client = auth.client().clone();
-        let originator = codex_otel::auth_storage::AuthStorageOriginator::current();
-        let exchange = async move {
-            let _profile_lock = profile_lock;
+        let result: Result<(), RefreshTokenError> = async {
             let refresh_response = request_chatgpt_token_refresh(
                 tokens.refresh_token.clone(),
                 &endpoint,
                 &client_id,
-                &client,
+                auth.client(),
                 reason,
             )
             .await?;
@@ -3900,6 +3894,8 @@ impl AuthManager {
                 endpoint == format!("{}/oauth/token", provenance.issuer.trim_end_matches('/'))
             });
 
+            let storage = Arc::clone(auth.storage());
+            let originator = codex_otel::auth_storage::AuthStorageOriginator::current();
             tokio::task::spawn_blocking(move || {
                 originator.sync_scope(|| {
                     persist_tokens(
@@ -3920,16 +3916,8 @@ impl AuthManager {
             })?
             .map_err(RefreshTokenError::from)?;
             Ok(())
-        };
-        let result: Result<(), RefreshTokenError> = if routed {
-            // Request cancellation must not discard a rotated token. The task
-            // holds the profile lock until the exchange and persistence finish.
-            tokio::spawn(exchange)
-                .await
-                .map_err(|_| std::io::Error::other("Credential refresh task failed."))?
-        } else {
-            exchange.await
-        };
+        }
+        .await;
         // Dropping this future while exchange or persistence is pending leaves
         // the attempted generation recorded. A known failure cannot settle an
         // earlier cancelled attempt; successful persistence can.

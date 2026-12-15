@@ -15,7 +15,8 @@ pub(super) fn check(
     auth_manager: &AuthManager,
     thread: &StoredThread,
 ) -> Result<(), JSONRPCErrorError> {
-    if !features.enabled(Feature::CliResumeAccountCheck)
+    if (!features.enabled(Feature::CliResumeAccountCheck)
+        && !codex_login::local_accounts::is_selected())
         || !matches!(client_name, Some("codex-tui" | "codex_exec"))
         || thread.rollout_path.is_none()
         || (thread.creator_user_id.is_none() && thread.creator_account_id.is_none())
@@ -26,6 +27,11 @@ pub(super) fn check(
         .auth_cached()
         .filter(CodexAuth::is_chatgpt_auth)
     else {
+        if codex_login::local_accounts::is_selected() {
+            return Err(invalid_request(
+                "Sign in to the selected ChatGPT account to resume this thread.",
+            ));
+        }
         // API keys and other auth modes do not identify a comparable ChatGPT account.
         return Ok(());
     };

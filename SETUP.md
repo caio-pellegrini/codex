@@ -1,121 +1,75 @@
-# Instalar e usar o Codex CLI deste fork
+# Codex personalizado
 
-Este fork é baseado no Codex CLI 0.175.0.
+Este repositório mantém o CLI personalizado e os scripts de distribuição. A base da versão 0.177.4 é [rust-v0.177.4](https://github.com/openai/codex/releases/tag/rust-v0.177.4). Os pacotes usam a forma `caio-vVERSÃO-rN`, com um build para macOS ARM64 e um para Linux x86_64 GNU. PC de casa e Vivobook recebem o mesmo pacote Linux, validado nos dois sistemas.
 
-## O que muda em relação ao Codex oficial
+## Instalação e atualização
 
-| Comando | Comportamento neste fork |
-| --- | --- |
-| `codex resume` | Mostra no seletor visual as sessões locais de todas as contas que usam o mesmo `CODEX_HOME`. Use `--all` para incluir outros diretórios. |
-| `codex resume --last` | Retoma a sessão local mais recente da pasta, inclusive se ela foi criada com outra conta. |
-| `codex resume <id>` | Abre a conversa pelo ID. Com a seleção de contas habilitada, usa a conta vinculada enquanto ela tiver cota confirmada. Caso contrário, escolhe a conta elegível com mais cota. A mesma regra vale para o seletor visual e para `--last`. |
-| `codex` | Com a seleção habilitada, inicia a sessão na conta disponível com a maior porcentagem livre na janela de uso mais restritiva. Em caso de empate, prefere a conta com menos sessões abertas. |
-| `codex exec` | Aplica a mesma seleção ao executar uma tarefa local. `exec resume` prefere a conta vinculada se ela tiver cota confirmada. Em `--json`, a seleção é informada em stderr e os eventos saem em stdout. |
-| `codex account pessoal` | Inicia uma sessão interativa com a conta indicada. O apelido precisa estar habilitado para a pasta. |
+Use Python 3.11 ou superior e curl. Mantenha `~/.local/bin` antes dos demais diretórios do Codex no PATH. Os pacotes ficam em `~/.local/lib/codex-caio/versions/`. Sessões, memórias, MCPs, skills, hooks e preferências continuam no CODEX_HOME dessa máquina.
 
-O apelido aparece na barra de status e a conta fica vinculada à sessão enquanto ela está em uso. A seleção de contas é opcional. Sem `[account_routing]`, o CLI usa o login padrão e o seletor continua mostrando o histórico local de todas as contas.
-
-`codex --cloud`, `codex resume --cloud` e `codex exec --cloud` usam a autenticação e os ambientes do Codex Cloud. A seleção por cota dos perfis do fork vale para sessões locais.
-
-Se uma sessão interativa com seleção automática parar por limite de uso, falta de créditos ou rejeição do login, o CLI pode reabrir a conversa pelo mesmo ID e pedir ao agente que continue a tarefa. Ele só tenta contas habilitadas para a pasta com cota confirmada e prefere outro modelo do catálogo da conta de destino. O comando `codex account <apelido>` mantém a conta escolhida explicitamente. Se houver texto ou imagens pendentes no compositor, o CLI deixa a sessão aberta para preservar esse conteúdo.
-
-## Instalação no Linux x86-64
-
-Você vai precisar de Git, Docker, GitHub CLI autenticado, Python 3.11 ou superior e `bwrap` no `PATH`. Execute os blocos no mesmo terminal Bash e pare se um comando falhar.
+Baixe `codex-update` e `SHA256SUMS` no [GitHub Releases](https://github.com/caio-pellegrini/codex/releases), confira o SHA-256 do atualizador e instale o script em `~/.local/bin/codex-update`. Use a versão da release que você baixou.
 
 ```bash
-version=0.175.0
-git clone --branch caio/main https://github.com/caio-pellegrini/codex.git codex-caio
-cd codex-caio
-src="$PWD"
-setup_dir="$(mktemp -d)"
-mkdir -p "$setup_dir/build"
-
-docker run --rm \
-  -v "$src:/src" \
-  -v "$setup_dir/build:/src/.local-build" \
-  -v codex-resume-cargo-cache:/usr/local/cargo/registry \
-  -v codex-resume-git-cache:/usr/local/cargo/git \
-  -e RUSTUP_TOOLCHAIN=1.99.1 -e CARGO_INCREMENTAL=0 \
-  rust:1.99.1-slim-bookworm bash /src/scripts/build-account-routing-linux.sh
+grep '  codex-update$' SHA256SUMS | shasum -a 256 --check
+mkdir -p ~/.local/bin
+install -m 755 codex-update ~/.local/bin/codex-update
 ```
 
-Use os arquivos auxiliares da mesma release oficial. Se o diretório da versão já existir, use-o. Caso contrário, baixe o pacote standalone da tag indicada.
+No Mac, configure o atalho oficial uma vez com `codex-update original /opt/homebrew/bin/codex`. No Linux, mantenha o `codex-original` existente ou aponte para o caminho absoluto de um pacote standalone oficial. Confirme com `codex-original --version`.
 
 ```bash
-official="$HOME/.codex/packages/standalone/releases/${version}-x86_64-unknown-linux-musl"
-if [ ! -x "$official/bin/codex" ]; then
-  asset=codex-package-x86_64-unknown-linux-musl.tar.gz
-  gh release download "rust-v$version" --repo openai/codex --pattern "$asset" --dir "$setup_dir"
-  official="$setup_dir/official"
-  mkdir -p "$official"
-  tar -xzf "$setup_dir/$asset" -C "$official"
-fi
-test "$("$official/bin/codex" --version)" = "codex-cli $version"
-
-revision="$(git rev-parse --short HEAD)"
-package="$HOME/.local/lib/codex-resume-all-accounts/${version}-routing-${revision}"
-if [ ! -e "$package" ]; then
-  install -D -m 755 "$src/codex-rs/target/dev-small/codex" "$package/bin/codex"
-  cp -a "$official/bin/codex-code-mode-host" "$official/bin/codex-exec-server" "$package/bin/"
-  cp -a "$official/codex-path" "$official/codex-resources" "$package/"
-  sed 's/"x86_64-unknown-linux-musl"/"x86_64-unknown-linux-gnu"/g' \
-    "$official/codex-package.json" > "$package/codex-package.json"
-fi
-"$package/bin/codex" --version
-python3 "$src/scripts/test-account-routing.py" "$package/bin/codex"
+codex-update stage caio-v0.177.4-r1
+codex-update status
 ```
 
-A última linha testa o binário em um diretório temporário, com contas fictícias. Para testar também a migração de um histórico local, acrescente `--previous-binary /caminho/do/codex-anterior`.
+O comando `stage` imprime o caminho absoluto do candidato. Use esse caminho nos testes antes da troca. Com a ativação autorizada, rode `codex-update activate caio-v0.177.4-r1`. Para futuras atualizações, `codex-update update` verifica e ativa a release estável mais recente. Informe a tag para escolher uma versão. `codex-update rollback` restaura o executável anterior, mantendo o histórico e as preferências no lugar. Para evitar disputas com um daemon ou migrações concorrentes, faça a troca com as sessões locais encerradas.
 
-Para usar o fork com o comando `codex`, coloque `~/.local/bin` antes da instalação anterior no `PATH`. Guarde o destino do link atual, se houver, para poder voltar à versão anterior.
+## Contas e continuidade
 
-```bash
-type -a codex || true
-mkdir -p "$HOME/.local/bin"
-codex_link="$HOME/.local/bin/codex"
-if [ -e "$codex_link" ] && [ ! -L "$codex_link" ]; then
-  printf '%s\n' "Preserve o executável existente em $codex_link antes de ativar."
-else
-  if [ -L "$codex_link" ]; then
-    readlink "$codex_link"
-  fi
-  switch_dir="$(mktemp -d "$HOME/.local/bin/.codex-switch.XXXXXX")"
-  ln -s "$package/bin/codex" "$switch_dir/codex"
-  mv -T "$switch_dir/codex" "$codex_link"
-  rmdir "$switch_dir"
-  hash -r
-  command -v codex
-  codex --version
-fi
-```
-
-Para voltar à instalação anterior, restaure o link que você guardou. Se você criou o link do zero, remova-o para voltar ao executável anterior no `PATH`.
-
-## Conectar e habilitar contas
-
-Abra um login por vez e escolha o e-mail e o workspace desejados. Os apelidos aceitam até 48 caracteres, usando letras minúsculas de `a` a `z`, dígitos e hífens. Use `--device-auth` para entrar com um código.
-
-```bash
-codex accounts login consultoria
-codex accounts login pessoal --device-auth
-codex accounts list
-```
-
-A lista consulta todos os perfis salvos e mostra a cota disponível, o limite atingido ou a necessidade de login. Se o servidor responder com 401 na consulta de cota, o CLI tenta renovar a credencial do perfil e consulta a cota novamente. Se a renovação falhar, a lista distingue uma indisponibilidade temporária de um login que precisa ser renovado.
-
-Em caso de rejeição persistente na consulta de cota, `${CODEX_HOME:-$HOME/.codex}/account-routing/auth-diagnostics.jsonl` registra o apelido, o horário, o código da falha, o resultado da renovação e o ID da requisição quando disponível. O arquivo usa permissões de leitura e escrita restritas ao usuário no Linux.
-
-Em `${CODEX_HOME:-$HOME/.codex}/config.toml`, acrescente os apelidos ao bloco `[account_routing]`. O recurso usa credenciais em arquivo, configuradas por `cli_auth_credentials_store = "file"` no nível raiz do TOML. Esse já é o padrão.
+Cadastre cada conta na própria máquina pelo login oficial do ChatGPT. As credenciais dos perfis legados continuam em `account-routing/profiles/`, respeitando o armazenamento de autenticação configurado. O exemplo abaixo acrescenta uma lista de contas ao TOML existente. A pasta mais específica define as contas permitidas para aquele projeto.
 
 ```toml
 [account_routing]
-accounts = ["consultoria", "pessoal"]
+accounts = ["pessoal", "trabalho"]
 
 [account_routing.folders]
-"~/projetos/consultoria" = ["consultoria"]
+"~/projetos/trabalho" = ["trabalho"]
 ```
 
-O bloco por pasta é opcional. A regra da pasta mais específica substitui a lista geral. Use caminhos absolutos ou iniciados por `~/`. Configuração, skills e histórico ficam no mesmo `CODEX_HOME`. Os logins ficam separados em `account-routing/profiles/` dentro dele.
+```bash
+codex accounts login pessoal --device-auth
+codex accounts list
+codex --account pessoal login status
+codex account pessoal
+codex --account pessoal resume
+codex --account pessoal resume ID_DA_SESSAO
+codex --account pessoal exec resume --last "Continue a tarefa"
+```
 
-Para renovar um login, feche as sessões que usam esse apelido e repita `codex accounts login pessoal`. Para desconectar o perfil, use `codex accounts logout pessoal` e retire o apelido das listas no TOML. Os comandos `codex login` e `codex logout` continuam gerenciando o login padrão.
+O seletor e `--last` usam o histórico da conta escolhida. Para retomar uma conversa de outro login, selecione a conta e o workspace originais. O vínculo de autoria do Codex oficial é respeitado. Limite de uso encerra a execução da conta escolhida. `codex accounts logout pessoal` desconecta só o perfil informado. O login padrão continua disponível pelos comandos oficiais.
+
+## Compilação e publicação
+
+Verifique espaço e memória antes de começar. Instale o Rust indicado por `codex-rs/rust-toolchain.toml`, Python 3.11+, Git e curl. No Mac, use Xcode. No Linux x86_64, use as ferramentas de compilação, clang, lld, cmake, pkg-config, libcap-dev, libasound2-dev e libssl-dev. Um ambiente Linux GNU com glibc mais antiga que a das máquinas de destino facilita a reutilização. Verifique as dependências do binário com `ldd` e execute o pacote em cada destino.
+
+```bash
+scripts/caio/build /caminho/absoluto/de/build
+python3 scripts/caio/test-distribution.py
+python3 scripts/caio/test-candidate.py /caminho/do/candidato/bin/codex
+```
+
+O script de build usa o commit local, verifica os SHA-256 do V8 e monta uma árvore de compilação separada para os ajustes do Cargo exigidos pela tag. Para testar migração, rode o teste com `--previous-binary` apontando para o 0.175.0 personalizado. Use `--rtk` para exercitar o hook nativo com um comando sintético. Verifique também a configuração local com `rtk init --show --codex`. Se a versão instalada só oferecer instruções, valide uma versão do RTK com `rtk hook codex` em ambiente isolado antes de configurar o hook da máquina.
+
+Empacote o binário em cada arquitetura usando os recursos da mesma release oficial. O script confere o SHA-256 do pacote upstream e imprime a linha de checksum do novo arquivo. Use um diretório de saída vazio.
+
+```bash
+tag=caio-v0.177.4-r1
+commit=$(git rev-parse HEAD)
+scripts/caio/package "$tag" aarch64-apple-darwin /caminho/do/binario-mac "$commit" /caminho/dos/artefatos
+scripts/caio/package "$tag" x86_64-unknown-linux-gnu /caminho/do/binario-linux "$commit" /caminho/dos/artefatos-linux
+```
+
+Valide os dois pacotes no Mac e nos dois Ubuntu antes de publicar. Reúna os dois arquivos `.tar.gz` e uma cópia de `scripts/caio/codex-update` no diretório de release. Gere `SHA256SUMS` com `shasum -a 256 codex-*.tar.gz codex-update > SHA256SUMS`. Anexe os quatro arquivos ao GitHub Releases, com a tag apontando para o commit efetivamente testado. Mantenha os artefatos fora do Git.
+
+O workflow `Caio native builds` usa runners padrão do GitHub nos dois sistemas. Ele roda quando uma branch `caio/upgrade-*` recebe mudanças no código ou no processo de build e também aceita execução manual. Ele compila, testa e prepara os pacotes com permissões de leitura. A validação nas três máquinas e a publicação ficam sob controle do mantenedor.
+
+A manutenção migrou para este repositório. Os patches 0.172.0 do repositório anterior ficam como referência histórica para arquivamento após a conclusão da migração.

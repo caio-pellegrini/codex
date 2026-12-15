@@ -45,10 +45,6 @@ fn main() -> anyhow::Result<()> {
                 eprintln!("ERROR: {message}");
                 true
             }
-            ExitReason::AccountRoutingFailure(failure) => {
-                eprintln!("ERROR: {}", failure.message);
-                true
-            }
             ExitReason::UserRequested | ExitReason::TurnInterrupted => false,
         };
 

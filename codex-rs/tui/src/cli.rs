@@ -20,6 +20,9 @@ pub struct Cli {
     #[clap(skip)]
     pub daemon_cli_executable: Option<AbsolutePathBuf>,
 
+    #[clap(skip)]
+    pub(crate) terminal_resume: Option<crate::terminal_resume::Launch>,
+
     /// Optional user prompt to start the session.
     #[arg(value_name = "PROMPT", value_hint = clap::ValueHint::Other)]
     pub prompt: Option<String>,
@@ -32,10 +35,6 @@ pub struct Cli {
     // These are not exposed as user flags on the base `codex` command.
     #[clap(skip)]
     pub resume_picker: bool,
-
-    /// Show the native picker and return the selected session without opening it.
-    #[clap(skip)]
-    pub resume_picker_result: Option<std::path::PathBuf>,
 
     #[clap(skip)]
     pub resume_last: bool,
