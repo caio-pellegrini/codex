@@ -778,6 +778,10 @@ fn handle_app_exit(
     };
 
     let update_action = exit_info.update_action;
+    if update_action.is_some() && is_caio_package() {
+        eprintln!("Use codex-update update to update this installation.");
+        return Ok(());
+    }
     if matches!(update_action, Some(UpdateAction::Daemon(_))) {
         for warning in exit_info.archive_warnings {
             eprintln!("{warning}");
@@ -882,7 +886,22 @@ fn resolve_windows_update_command_from_path(
         .ok_or_else(|| anyhow::anyhow!("could not find update command `{command}` on PATH"))
 }
 
+fn is_caio_package() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| {
+            exe.parent()?
+                .parent()
+                .map(|root| root.join("codex-build.json"))
+        })
+        .is_some_and(|manifest| manifest.is_file())
+}
+
 fn run_update_command() -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !is_caio_package(),
+        "Use codex-update update to update this installation.",
+    );
     #[cfg(debug_assertions)]
     {
         anyhow::bail!(
@@ -1157,7 +1176,7 @@ async fn dispatch_cli(
     remote_control_disabled: bool,
     resume_token: Option<String>,
 ) -> anyhow::Result<Option<impl Future<Output = anyhow::Result<()>>>> {
-    let args = local_accounts::normalize_args(std::env::args_os().collect());
+    let args = local_accounts::normalize_args(std::env::args_os().collect())?;
     let mut cli = config_override_args::try_parse_from(args).unwrap_or_else(|error| error.exit());
     if (cli.interactive.cloud.enabled || cli.interactive.cloud.environment.is_some())
         && !matches!(

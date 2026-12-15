@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io;
 use std::path::Path;
@@ -7,33 +6,19 @@ use std::path::PathBuf;
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::ensure;
+use codex_config::config_toml::AccountRoutingToml;
 use codex_login::local_accounts::profile_directory;
 use serde::Deserialize;
 
 #[derive(Default, Deserialize)]
 struct UserConfig {
     #[serde(default)]
-    account_routing: Accounts,
-}
-
-#[derive(Default, Deserialize)]
-struct Accounts {
-    #[serde(default)]
-    accounts: Vec<String>,
-    #[serde(default)]
-    folders: BTreeMap<PathBuf, Vec<String>>,
+    account_routing: AccountRoutingToml,
 }
 
 /// Support the old account commands without changing the upstream subcommands.
-pub(super) fn normalize_args(mut args: Vec<OsString>) -> Vec<OsString> {
+pub(super) fn normalize_args(mut args: Vec<OsString>) -> Result<Vec<OsString>> {
     match args.get(1).and_then(|value| value.to_str()) {
-        Some("account")
-            if args
-                .get(2)
-                .is_some_and(|value| !value.to_string_lossy().starts_with('-')) =>
-        {
-            args[1] = "--account".into();
-        }
         Some("accounts") => match args.get(2).and_then(|value| value.to_str()) {
             Some("list") if args.len() == 3 => {
                 args.truncate(2);
@@ -47,24 +32,35 @@ pub(super) fn normalize_args(mut args: Vec<OsString>) -> Vec<OsString> {
                 args[1] = "--account".into();
                 args.swap(2, 3);
             }
-            _ => {}
+            Some("--help" | "-h") => {
+                args.remove(1);
+            }
+            _ => anyhow::bail!(
+                "Use codex accounts list, codex accounts login ALIAS, or codex accounts logout ALIAS."
+            ),
         },
+        Some("account") => {
+            args[1] = "--account".into();
+        }
         _ => {}
     }
-    args
+    Ok(args)
 }
 
-fn read_config(home: &Path) -> Result<Accounts> {
+fn read_config(home: &Path) -> Result<AccountRoutingToml> {
     match std::fs::read_to_string(home.join("config.toml")) {
         Ok(text) => Ok(toml::from_str::<UserConfig>(&text)
             .context("Reading named accounts in the user config")?
             .account_routing),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Accounts::default()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(AccountRoutingToml::default()),
         Err(error) => Err(error.into()),
     }
 }
 
-fn project_accounts<'a>(cwd: Option<&Path>, config: &'a Accounts) -> Result<&'a [String]> {
+fn project_accounts<'a>(
+    cwd: Option<&Path>,
+    config: &'a AccountRoutingToml,
+) -> Result<&'a [String]> {
     let current = std::env::current_dir()?;
     let project = match cwd {
         Some(cwd) => current.join(cwd).canonicalize()?,
@@ -141,12 +137,14 @@ pub(super) fn select(
             "Account '{alias}' is not enabled for this directory.",
         );
     }
+    ensure!(
+        !codex_login::is_workload_identity_selected(),
+        "Named accounts are unavailable with workload identity.",
+    );
     for variable in [
-        "OPENAI_API_KEY",
-        "CODEX_API_KEY",
-        "CODEX_ACCESS_TOKEN",
-        "CODEX_AUTH_BEARER_TOKEN",
-        "CODEX_WORKLOAD_IDENTITY_TOKEN",
+        codex_login::OPENAI_API_KEY_ENV_VAR,
+        codex_login::CODEX_API_KEY_ENV_VAR,
+        codex_login::CODEX_ACCESS_TOKEN_ENV_VAR,
     ] {
         ensure!(
             std::env::var_os(variable).is_none_or(|value| value.is_empty()),

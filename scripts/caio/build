@@ -80,10 +80,14 @@ git -C "$v8" -c advice.detachedHead=false checkout --detach --no-recurse-submodu
 source="$work/source-$target"
 mkdir -p "$source"
 if [[ -e "$root/.git" ]]; then
-  git -C "$root" archive --format=tar HEAD | tar -xf - -C "$source"
+  STABLE_GIT_COMMIT=$(git -C "$root" rev-parse HEAD)
+  git -C "$root" archive --format=tar "$STABLE_GIT_COMMIT" | tar -xf - -C "$source"
 else
+  STABLE_GIT_COMMIT=${CODEX_SOURCE_COMMIT:?Set CODEX_SOURCE_COMMIT to the commit exported into the source directory.}
   (cd "$root" && tar -cf - .) | tar -xf - -C "$source"
 fi
+[[ "$STABLE_GIT_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+export STABLE_GIT_COMMIT
 python3 - "$source/codex-rs" "$pin" "$v8" <<'PYCODE'
 import json
 from pathlib import Path
@@ -102,7 +106,13 @@ pattern = r'(\[\[package\]\]\nname = "v8"\nversion = "[^"]+"\n)source = "git\+ht
 text, count = re.subn(pattern, r"\1", lockfile.read_text())
 if count != 1:
     raise SystemExit("Unexpected V8 pin in Cargo.lock")
-lockfile.write_text(text)
+# Release tags set the workspace version but leave workspace packages at 0.0.0.
+version = re.search(r'^version = "([0-9]+\.[0-9]+\.[0-9]+)"$', manifest.read_text(), re.M)[1]
+entries = text.split("[[package]]")
+for index, entry in enumerate(entries):
+    if '\nsource = ' not in entry and '\nversion = "0.0.0"\n' in entry:
+        entries[index] = entry.replace('\nversion = "0.0.0"\n', f'\nversion = "{version}"\n', 1)
+lockfile.write_text("[[package]]".join(entries))
 PYCODE
 
 cd "$source/codex-rs"

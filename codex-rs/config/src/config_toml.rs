@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::num::NonZeroUsize;
 use std::path::Path;
+use std::path::PathBuf;
 
 use crate::HooksToml;
 use crate::browser_use::BrowserUseConfigToml;
@@ -171,10 +172,23 @@ pub struct RolloutTraceToml {
     pub max_bytes: Option<u64>,
 }
 
+/// Named ChatGPT accounts available for explicit local selection.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct AccountRoutingToml {
+    #[serde(default)]
+    pub accounts: Vec<String>,
+    #[serde(default)]
+    pub folders: BTreeMap<PathBuf, Vec<String>>,
+}
+
 /// Base config deserialized from ~/.codex/config.toml.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ConfigToml {
+    /// Named ChatGPT accounts available for explicit local selection.
+    pub account_routing: Option<AccountRoutingToml>,
+
     /// Optional override of model selection.
     pub model: Option<String>,
     /// Default Daybreak preference for new threads and non-interactive turns.

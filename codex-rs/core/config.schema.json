@@ -6,6 +6,30 @@
       "description": "A path that is guaranteed to be absolute and normalized (though it is not guaranteed to be canonicalized or exist on the filesystem).\n\nIMPORTANT: When deserializing an `AbsolutePathBuf`, a base path must be set using [AbsolutePathBufGuard::new]. If no base path is set, the deserialization will fail unless the path being deserialized is already absolute.",
       "type": "string"
     },
+    "AccountRoutingToml": {
+      "additionalProperties": false,
+      "description": "Named ChatGPT accounts available for explicit local selection.",
+      "properties": {
+        "accounts": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "folders": {
+          "additionalProperties": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "default": {},
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
     "AgentRoleToml": {
       "additionalProperties": false,
       "properties": {
@@ -8241,6 +8265,14 @@
   },
   "description": "Base config deserialized from ~/.codex/config.toml.",
   "properties": {
+    "account_routing": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/AccountRoutingToml"
+        }
+      ],
+      "description": "Named ChatGPT accounts available for explicit local selection."
+    },
     "agents": {
       "allOf": [
         {
