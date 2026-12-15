@@ -7,6 +7,8 @@ import http.server
 import json
 import os
 from pathlib import Path
+import select
+import shlex
 import subprocess
 import tempfile
 import threading
@@ -17,6 +19,7 @@ class Backend(http.server.ThreadingHTTPServer):
     def __init__(self):
         self.calls = []
         self.limit = None
+        self.request_shell = False
         super().__init__(("127.0.0.1", 0), Handler)
 
 
@@ -78,6 +81,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             }},
             {"type": "response.completed", "response": {"id": response_id}},
         ]
+        if self.server.request_shell:
+            self.server.request_shell = False
+            events[1] = {"type": "response.output_item.done", "item": {
+                "type": "function_call", "call_id": "fixture-shell", "name": "exec_command",
+                "arguments": json.dumps({"cmd": "git status --short", "login": False}),
+            }}
         result = "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events)
         self.reply(200, result, "text/event-stream")
 
@@ -101,7 +110,7 @@ def synthetic_auth(alias):
     }
 
 
-def run_fixture(binary, root, server, previous=None):
+def run_fixture(binary, root, server, previous=None, rtk=None):
     home = root / "codex"
     profiles = home / "account-routing/profiles"
     profiles.mkdir(parents=True)
@@ -197,6 +206,74 @@ def run_fixture(binary, root, server, previous=None):
     assert (home / "auth.json").read_bytes() == default_auth
     print("PASS limite respeitado e credencial padrão preservada", flush=True)
 
+    if rtk:
+        check_rtk(rtk, root)
+        server.limit = None
+        fixture_bin = root / "bin"
+        fixture_bin.mkdir()
+        wrapper = fixture_bin / "rtk"
+        calls = cwd / "rtk-calls"
+        wrapper.write_text(
+            "#!/bin/sh\n"
+            f"printf '%s\\n' \"$*\" >> {shlex.quote(str(calls))}\n"
+            f"exec {shlex.quote(str(rtk))} \"$@\"\n"
+        )
+        wrapper.chmod(0o755)
+        env["PATH"] = f"{fixture_bin}{os.pathsep}{env['PATH']}"
+        env["RTK_DB_PATH"] = str(root / "rtk.sqlite")
+        subprocess.run(["git", "init", "--quiet", str(cwd)], check=True, env=env)
+        (home / "hooks.json").write_text(json.dumps({"hooks": {"PreToolUse": [{
+            "matcher": "^Bash$", "hooks": [{
+                "type": "command", "command": f"{shlex.quote(str(rtk))} hook codex",
+            }],
+        }]}}))
+        trust_fixture_hook(binary, cwd, env, config)
+        server.request_shell = True
+        run("--account", "alpha", "exec", *flags, "Invoke the synthetic shell tool")
+        assert calls.read_text().splitlines() == ["git status --short"]
+        print("PASS Codex executou o comando reescrito pelo hook RTK", flush=True)
+
+
+def trust_fixture_hook(binary, cwd, env, config):
+    with subprocess.Popen(
+        [str(binary), "app-server", "--listen", "stdio://"], cwd=cwd, env=env,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0,
+    ) as process:
+        def send(method, params=None, request_id=None):
+            message = {"method": method}
+            if params is not None:
+                message["params"] = params
+            if request_id is not None:
+                message["id"] = request_id
+            process.stdin.write((json.dumps(message) + "\n").encode())
+
+        def receive(request_id):
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
+                if not select.select([process.stdout], [], [], max(0, deadline - time.monotonic()))[0]:
+                    break
+                line = process.stdout.readline()
+                if not line:
+                    break
+                reply = json.loads(line)
+                if reply.get("id") == request_id:
+                    return reply["result"]
+            raise AssertionError(f"Hook fixture RPC {request_id} timed out")
+
+        try:
+            send("initialize", {"clientInfo": {"name": "rtk-fixture", "version": "1"}}, 1)
+            receive(1)
+            send("initialized")
+            send("hooks/list", {"cwds": [str(cwd)]}, 2)
+            listing = receive(2)["data"]
+        finally:
+            process.terminate()
+    hook, = [entry for item in listing for entry in item["hooks"]
+             if entry["eventName"] in ("PreToolUse", "preToolUse") and "hook codex" in entry.get("command", "")]
+    with config.open("a") as file:
+        file.write(f'\n[hooks.state.{json.dumps(hook["key"])}]\n')
+        file.write(f'trusted_hash = {json.dumps(hook["currentHash"])}\n')
+
 
 def check_rtk(binary, cwd):
     event = {
@@ -226,9 +303,8 @@ def main():
         worker = threading.Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:
-            run_fixture(args.binary.resolve(strict=True), root, server, args.previous_binary)
-            if args.rtk:
-                check_rtk(args.rtk, root)
+            rtk = args.rtk.resolve(strict=True) if args.rtk else None
+            run_fixture(args.binary.resolve(strict=True), root, server, args.previous_binary, rtk)
         finally:
             server.shutdown()
             worker.join()
