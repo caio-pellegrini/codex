@@ -161,7 +161,10 @@ def run_fixture(binary, root, server, previous=None):
     flags = ("--json", "--skip-git-repo-check")
     if previous:
         original_config = config.read_text()
-        config.write_text(original_config.replace('["alpha", "beta"]', '["alpha"]'))
+        # Start through the old default login to exercise its persisted session
+        # format without invoking its automatic account selection.
+        config.write_text(original_config.split("[account_routing]", 1)[0])
+        (home / "auth.json").write_text(json.dumps(synthetic_auth("alpha")))
         try:
             initial = subprocess.run(
                 [str(previous), "exec", *flags, "First synthetic message"],
@@ -170,6 +173,7 @@ def run_fixture(binary, root, server, previous=None):
             assert initial.returncode == 0, (initial.stdout, initial.stderr)
         finally:
             config.write_text(original_config)
+            (home / "auth.json").write_bytes(default_auth)
     else:
         initial = run("--account", "alpha", "exec", *flags, "First synthetic message")
     events = [json.loads(line) for line in initial.stdout.splitlines()]
