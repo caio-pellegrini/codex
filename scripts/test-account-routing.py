@@ -172,7 +172,7 @@ class Terminal:
             os.chdir(cwd)
             os.execve(args[0], args, env)
         self.output = b""
-        fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", 32, 130, 0, 0))
+        fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", 32, 200, 0, 0))
 
     def collect(self):
         if not select.select([self.fd], [], [], 0.05)[0]:
@@ -196,7 +196,7 @@ class Terminal:
 
     def shows_account_footer(self, alias):
         # Ratatui can move the cursor over the blank between the label and alias.
-        return re.search(rb"account(?: |\x1b\[\d+;\d+H)" + re.escape(alias.encode()), self.output)
+        return re.search(rb"account(?: |\x1b\[\d+;\d+H)+ *" + re.escape(alias.encode()), self.output)
 
     def wait_for(self, condition, timeout=15):
         deadline = time.monotonic() + timeout
@@ -220,16 +220,24 @@ class Terminal:
         if self.pid is None:
             os.close(self.fd)
             return
+        if os.waitpid(self.pid, os.WNOHANG)[0]:
+            self.pid = None
+            os.close(self.fd)
+            return
         try:
             os.killpg(self.pid, signal.SIGTERM)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
+            # macOS reports EPERM for a group whose leader already exited.
             pass
         for _ in range(20):
             if os.waitpid(self.pid, os.WNOHANG)[0]:
                 break
             time.sleep(0.05)
         else:
-            os.killpg(self.pid, signal.SIGKILL)
+            try:
+                os.killpg(self.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
             os.waitpid(self.pid, 0)
         os.close(self.fd)
 
