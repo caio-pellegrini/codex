@@ -5,7 +5,6 @@ use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::num::NonZeroUsize;
 use std::path::Path;
-use std::path::PathBuf;
 
 use crate::HooksToml;
 use crate::browser_use::BrowserUseConfigToml;
@@ -172,21 +171,20 @@ pub struct RolloutTraceToml {
     pub max_bytes: Option<u64>,
 }
 
-/// Named ChatGPT accounts available for explicit local selection.
-#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq, JsonSchema)]
-#[schemars(deny_unknown_fields)]
+/// Base config deserialized from ~/.codex/config.toml.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
 pub struct AccountRoutingToml {
-    #[serde(default)]
+    /// Account aliases available unless a folder has its own list.
     pub accounts: Vec<String>,
-    #[serde(default)]
-    pub folders: BTreeMap<PathBuf, Vec<String>>,
+    /// Account aliases allowed under each configured absolute folder.
+    pub folders: BTreeMap<String, Vec<String>>,
 }
 
-/// Base config deserialized from ~/.codex/config.toml.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ConfigToml {
-    /// Named ChatGPT accounts available for explicit local selection.
+    /// Opt-in local routing for interactive ChatGPT accounts. Only the user file is consulted.
     pub account_routing: Option<AccountRoutingToml>,
 
     /// Optional override of model selection.

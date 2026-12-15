@@ -14,6 +14,7 @@ use codex_app_server_protocol::DesktopOnboardingEntrypoint;
 use codex_app_server_protocol::GetAccountRateLimitsParams;
 use codex_core::McpRefreshReason;
 use codex_login::LoginOnboardingEntrypoint;
+use codex_login::auth::RefreshTokenFailedReason;
 use codex_login::login_with_bedrock_access_keys;
 use codex_mcp::ema_auth_scope;
 use codex_model_provider::is_supported_amazon_bedrock_region;
@@ -1262,6 +1263,24 @@ impl AccountRequestProcessor {
             ));
         }
 
+        if codex_login::account_routing::is_active()
+            && self
+                .auth_manager
+                .refresh_failure_for_auth(&auth)
+                .is_some_and(|failure| {
+                    matches!(
+                        failure.reason,
+                        RefreshTokenFailedReason::Expired
+                            | RefreshTokenFailedReason::Exhausted
+                            | RefreshTokenFailedReason::Revoked
+                    )
+                })
+        {
+            return Err(invalid_request(
+                "chatgpt authentication required to read rate limits",
+            ));
+        }
+
         let client = self
             .backend_client_for_config(&config, &auth, http_client_factory)
             .await?;
@@ -1283,8 +1302,18 @@ impl AccountRequestProcessor {
                 Self::detailed_rate_limit_reset_credits(&client).await
             }
         },);
-        let response = response
-            .map_err(|err| internal_error(format!("failed to fetch codex rate limits: {err}")))?;
+        let response = response.map_err(|err| {
+            if codex_login::account_routing::is_active()
+                && err
+                    .downcast_ref::<codex_backend_client::RequestError>()
+                    .is_some_and(codex_backend_client::RequestError::is_unauthorized)
+            {
+                let mut error = internal_error("The usage service rejected the credential.");
+                error.data = Some(serde_json::json!({"quotaCredentialRejected": true}));
+                return error;
+            }
+            internal_error(format!("failed to fetch codex rate limits: {err}"))
+        })?;
         if response.rate_limits.is_empty() {
             return Err(internal_error(
                 "failed to fetch codex rate limits: no snapshots returned",
