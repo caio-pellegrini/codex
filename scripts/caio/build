@@ -64,6 +64,14 @@ export CARGO_PROFILE_RELEASE_OPT_LEVEL=1
 export CARGO_PROFILE_RELEASE_DEBUG=0
 export CARGO_PROFILE_RELEASE_STRIP=symbols
 
+if [[ "$target" == aarch64-apple-darwin ]]; then
+  # Keep developer home paths out of panic locations and other embedded paths.
+  remap=$(printf '%s\037%s' "--remap-path-prefix=$HOME=/codex-build-home" "--remap-path-prefix=$work=/codex-build")
+  export CARGO_ENCODED_RUSTFLAGS="$remap"
+  export CFLAGS="${CFLAGS:+$CFLAGS }-ffile-prefix-map=$HOME=/codex-build-home"
+  export CXXFLAGS="${CXXFLAGS:+$CXXFLAGS }-ffile-prefix-map=$HOME=/codex-build-home"
+fi
+
 # Link prebuilt V8. Use its exact Git tree without fetching Chromium submodules.
 # Cargo's path override changes only the v8 source line in the scratch lockfile.
 v8="$work/v8-source-$version"

@@ -57,6 +57,8 @@ def main():
         parser.error("Informe a tag caio-vVERSÃO-rN e o SHA completo do commit compilado.")
     version = match[1]
     binary = args.binary.resolve(strict=True)
+    if str(Path.home()).encode() in binary.read_bytes():
+        parser.error("O executável contém caminho do perfil local. Recompile com scripts/caio/build.")
     actual = subprocess.check_output([str(binary), "--version"], text=True).strip()
     if actual != f"codex-cli {version}":
         parser.error(f"Versão do executável inesperada: {actual}")
