@@ -45,7 +45,7 @@ codex --account pessoal resume ID_DA_SESSAO
 codex --account pessoal exec resume --last "Continue a tarefa"
 ```
 
-O seletor e `--last` usam o histórico da conta escolhida. Para retomar uma conversa de outro login, selecione a conta e o workspace originais. O vínculo de autoria do Codex oficial é respeitado. Limite de uso encerra a execução da conta escolhida. `codex accounts logout pessoal` desconecta só o perfil informado. O login padrão continua disponível pelos comandos oficiais.
+O seletor de `codex resume`, o `/resume` e a busca com `--last` mostram as sessões locais de todas as contas. Ao retomar uma sessão, o Codex prefere a conta que a criou quando ela ainda tem cota; caso contrário, escolhe a conta elegível com mais cota, sem pedir novo login. Se uma conta atingir o limite de uso ou perder o login durante a sessão, o Codex retoma a mesma conversa com a próxima conta elegível. O apelido da conta em uso aparece na barra de status. `codex accounts logout pessoal` desconecta só o perfil informado. O login padrão continua disponível pelos comandos oficiais.
 
 ## Compilação e publicação
 
