@@ -15,6 +15,7 @@ use crate::agent::host::InheritedSessionId;
 use crate::agents_md_manager::AgentsMdManager;
 use crate::agents_md_manager::SessionInstructions;
 use crate::config::ConstraintError;
+use crate::config::is_builtin_permission_profile_name;
 use crate::environment_selection::ThreadEnvironments;
 use crate::environment_selection::TurnEnvironmentSnapshot;
 use crate::guardian_review::PreserveReviewWrites;
@@ -104,7 +105,7 @@ pub(crate) struct Session {
     /// The set of enabled features should be invariant for the lifetime of the
     /// session.
     pub(super) features: ManagedFeatures,
-    pub(super) isolation: codex_extension_api::SessionIsolation,
+    pub(crate) isolation: codex_extension_api::SessionIsolation,
     pub(super) skip_executor_capability_discovery: bool,
     pub(crate) tool_policy: Arc<codex_extension_api::ToolPolicy>,
     pub(crate) windows_sandbox_proxy_settings_mode:
@@ -360,7 +361,14 @@ impl SessionConfiguration {
                 .original_config_do_not_use
                 .requested_approvals_reviewer,
             permission_profile: self.materialized_permission_profile(environment_selections),
-            active_permission_profile: self.active_permission_profile(),
+            // Resume must re-resolve a named fallback's read restrictions. Built-in
+            // fallbacks have no custom rules and can retain their saved policy.
+            active_permission_profile: self.active_permission_profile().or_else(|| {
+                self.permission_profile_state
+                    .constrained_profile()
+                    .filter(|profile| !is_builtin_permission_profile_name(&profile.id))
+                    .cloned()
+            }),
             cwd: self.legacy_fallback_cwd.clone(),
             runtime_workspace_roots: Some(self.runtime_workspace_roots.clone()),
             reasoning_effort: collaboration_mode.reasoning_effort(),
@@ -649,9 +657,11 @@ async fn warm_plugins_and_skills_for_session_init(
     turn_environments: &TurnEnvironmentSnapshot,
     extensions: &codex_extension_api::ExtensionRegistry<Config>,
     session_source: &SessionSource,
+    isolation: codex_extension_api::SessionIsolation,
 ) -> Vec<SkillError> {
-    // Guardian does not consume skills, including the legacy empty-registry catalog.
-    if crate::guardian::is_basic_session_source(session_source) {
+    if isolation == codex_extension_api::SessionIsolation::Explicit
+        || crate::guardian::is_basic_session_source(session_source)
+    {
         return Vec::new();
     }
     let plugins_input = config.plugins_config_input();
@@ -1038,7 +1048,7 @@ impl Session {
             .map(|policy| *policy)
             .unwrap_or_default();
         if !session_configuration.session_source.is_non_root_agent()
-            && isolation != codex_extension_api::SessionIsolation::Isolated
+            && isolation == codex_extension_api::SessionIsolation::Inherit
         {
             instructions.thread_provider = agent_control
                 .runtime()
@@ -1219,7 +1229,9 @@ impl Session {
         {
             thread_extension_data.insert(crate::agent::helper_daybreak::Enrollment::Root);
         }
-        let guardian_evidence = Arc::new(crate::context::GuardianReviewEvidence::default());
+        let guardian_evidence = Arc::new(crate::context::GuardianReviewEvidence::new(
+            config.guardian_async_context_budgeting(),
+        ));
         thread_extension_data.insert_arc(Arc::clone(&guardian_evidence));
         // Kick off independent async setup tasks in parallel to reduce startup latency.
         //
@@ -1392,7 +1404,9 @@ impl Session {
         let mcp_disabled_plugin_ids = session_configuration.disabled_plugin_ids.clone();
         let auth_and_mcp_fut = async move {
             let auth = mcp_auth.await;
-            if config_for_mcp.features.plugin_recommendations_enabled() {
+            if isolation != codex_extension_api::SessionIsolation::Explicit
+                && config_for_mcp.features.plugin_recommendations_enabled()
+            {
                 let plugins_config = config_for_mcp.plugins_config_input();
                 let auth_for_prewarm = auth.clone();
                 // Fetch the catalog while MCP and plugin/skill initialization continue.
@@ -1650,10 +1664,10 @@ impl Session {
                 &crate::config::legacy_multi_agent_disabled_sources(&config.config_layer_stack),
             );
 
-            let default_shell = session_configuration
-                .user_shell_override
-                .clone()
-                .unwrap_or_else(shell::default_user_shell);
+            let default_shell = match session_configuration.user_shell_override.clone() {
+                Some(shell) => shell,
+                None => tokio::task::spawn_blocking(shell::default_user_shell).await?,
+            };
             let credential_broker_available = (config.features.enabled(Feature::NetworkProxy)
                 || config.features.enabled(Feature::CredentialMasking))
                 && config
@@ -1734,6 +1748,7 @@ impl Session {
                 &resolved_environments,
                 extensions.as_ref(),
                 &session_configuration.session_source,
+                isolation,
             ))
             .instrument(info_span!(
                 "session_init.plugin_skill_warmup",
@@ -1877,6 +1892,7 @@ impl Session {
             ));
             let hooks_config = build_hooks_config(
                 &config,
+                isolation,
                 plugins_manager.as_ref(),
                 resolved_environments.single_local_environment(),
                 &session_configuration.disabled_plugin_ids,
@@ -1887,11 +1903,21 @@ impl Session {
                 thread_id,
                 session: OnceLock::new(),
             });
+            if isolation == codex_extension_api::SessionIsolation::Explicit {
+                hooks_config.validate_explicit_enablement(config.features.required_value(Feature::CodexHooks))?;
+            }
             let (hooks, async_hook_results) = Hooks::new(
                 hooks_config,
                 thread_id,
                 hook_mcp_executor.clone(),
             )?;
+            if isolation == codex_extension_api::SessionIsolation::Explicit {
+                if tool_policy.dynamic_tools_only {
+                    validate_hooks_for_fixed_tools(&hooks, &tool_policy, &session_configuration.dynamic_tools)?;
+                } else {
+                    hooks.validate_explicit_session(/*tool_names*/ None)?;
+                }
+            }
             for warning in hooks.startup_warnings() {
                 post_session_configured_events.push(Event {
                     id: INITIAL_SUBMIT_ID.to_owned(),
@@ -2054,7 +2080,8 @@ impl Session {
                 config.features.enabled(Feature::ContentItemKinds),
                 reasoning_effort_override_enabled,
                 config.features.enabled(Feature::EnableRequestCompression),
-                config.features.enabled(Feature::RuntimeMetrics),
+                config.features.enabled(Feature::RuntimeMetrics)
+                    || config.features.enabled(Feature::CriticalPathTiming),
                 Self::build_model_client_beta_features_header(config.as_ref()),
                 /*concurrent_reasoning_summaries_enabled*/
                 config
