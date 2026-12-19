@@ -7,6 +7,7 @@ on:
       - ".github/workflows/caio-native-builds.yml"
       - "codex-rs/**"
       - "scripts/caio/**"
+      - "scripts/test-account-routing.py"
       - "third_party/v8/**"
   workflow_dispatch:
     inputs:
@@ -52,7 +53,7 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           python3 scripts/caio/test-distribution.py
-          python3 scripts/caio/test-candidate.py "$RUNNER_TEMP/codex-caio/target-$TARGET/$TARGET/release/codex"
+          python3 scripts/test-account-routing.py "$RUNNER_TEMP/codex-caio/target-$TARGET/$TARGET/release/codex"
       - name: Package
         env:
           TARGET: ${{ matrix.target }}

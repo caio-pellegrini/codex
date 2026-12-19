@@ -224,6 +224,17 @@ class Terminal:
             self.pid = None
             os.close(self.fd)
             return
+        # On macOS, killing both the launcher and its resumed child can block
+        # waitpid while the PTY is open. Let the foreground TUI quit first.
+        if os.uname().sysname == "Darwin" and b"Resuming session" in self.output:
+            for _ in range(4):
+                self.send(b"\x03")
+                for _ in range(10):
+                    self.collect()
+                    if os.waitpid(self.pid, os.WNOHANG)[0]:
+                        os.close(self.fd)
+                        return
+                    time.sleep(0.04)
         try:
             os.killpg(self.pid, signal.SIGTERM)
         except (ProcessLookupError, PermissionError):
@@ -238,7 +249,9 @@ class Terminal:
                 os.killpg(self.pid, signal.SIGKILL)
             except (ProcessLookupError, PermissionError):
                 pass
+            os.close(self.fd)
             os.waitpid(self.pid, 0)
+            return
         os.close(self.fd)
 
 
