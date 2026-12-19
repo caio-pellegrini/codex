@@ -1,6 +1,6 @@
 # Codex personalizado
 
-Este repositório mantém o CLI personalizado e os scripts de distribuição. A base da versão 0.177.4 é [rust-v0.177.4](https://github.com/openai/codex/releases/tag/rust-v0.177.4). Os pacotes usam a forma `caio-vVERSÃO-rN`, com um build para macOS ARM64 e um para Linux x86_64 GNU. PC de casa e Vivobook recebem o mesmo pacote Linux, validado nos dois sistemas.
+Este repositório mantém o CLI personalizado e os scripts de distribuição. A base da versão 0.179.0 é [rust-v0.179.0](https://github.com/openai/codex/releases/tag/rust-v0.179.0). Os pacotes usam a forma `caio-vVERSÃO-rN`, com um build para macOS ARM64 e um para Linux x86_64 GNU. PC de casa e Vivobook recebem o mesmo pacote Linux, validado nos dois sistemas.
 
 ## Instalação e atualização
 
@@ -17,11 +17,11 @@ install -m 755 codex-update ~/.local/bin/codex-update
 No Mac, configure o atalho oficial uma vez com `codex-update original /opt/homebrew/bin/codex`. No Linux, mantenha o `codex-original` existente ou aponte para o caminho absoluto de um pacote standalone oficial. Confirme com `codex-original --version`.
 
 ```bash
-codex-update stage caio-v0.177.4-r1
+codex-update stage caio-v0.179.0-r1
 codex-update status
 ```
 
-O comando `stage` imprime o caminho absoluto do candidato. Use esse caminho nos testes antes da troca. Com a ativação autorizada, rode `codex-update activate caio-v0.177.4-r1`. Para futuras atualizações, `codex-update update` verifica e ativa a release estável mais recente. Informe a tag para escolher uma versão. `codex-update rollback` restaura o executável anterior, mantendo o histórico e as preferências no lugar. Para evitar disputas com um daemon ou migrações concorrentes, faça a troca com as sessões locais encerradas.
+O comando `stage` imprime o caminho absoluto do candidato. Use esse caminho nos testes antes da troca. Com a ativação autorizada, rode `codex-update activate caio-v0.179.0-r1`. Para futuras atualizações, `codex-update update` verifica e ativa a release estável mais recente. Informe a tag para escolher uma versão. `codex-update rollback` restaura o executável anterior, mantendo o histórico e as preferências no lugar. Para evitar disputas com um daemon ou migrações concorrentes, faça a troca com as sessões locais encerradas.
 
 ## Contas e continuidade
 
@@ -54,17 +54,17 @@ Verifique espaço e memória antes de começar. Instale o Rust indicado por `cod
 ```bash
 scripts/caio/build /caminho/absoluto/de/build
 python3 scripts/caio/test-distribution.py
-python3 scripts/caio/test-candidate.py /caminho/do/candidato/bin/codex
+python3 scripts/test-account-routing.py /caminho/do/candidato/bin/codex
 ```
 
 No Mac, defina `CODEX_CODESIGN_IDENTITY` com o nome ou o SHA-1 de um certificado local de assinatura de código (por exemplo, `Codex Caio Local Signing`, nas Chaves de login). O build assina o executável com o identificador fixo `com.caio.codex`. Com a mesma identidade em todos os builds, a autorização "Permitir Sempre" das Chaves continua valendo após atualizações e rollbacks. Sem a variável, o binário fica com assinatura ad-hoc e o macOS volta a pedir a senha a cada build novo.
 
-O script de build usa o commit local, verifica os SHA-256 do V8 e monta uma árvore de compilação separada para os ajustes do Cargo exigidos pela tag. Para testar migração, rode o teste com `--previous-binary` apontando para o 0.175.0 personalizado. Use `--rtk` para exercitar o hook nativo com um comando sintético. Verifique também a configuração local com `rtk init --show --codex`. Se a versão instalada só oferecer instruções, valide uma versão do RTK com `rtk hook codex` em ambiente isolado antes de configurar o hook da máquina.
+O script de build usa o commit local, verifica os SHA-256 do V8 e monta uma árvore de compilação separada para os ajustes do Cargo exigidos pela tag. Para testar migração, rode o teste com `--previous-binary` apontando para o executável personalizado anterior. Verifique também a configuração local com `rtk init --show --codex`. Se a versão instalada só oferecer instruções, valide uma versão do RTK com `rtk hook codex` em ambiente isolado antes de configurar o hook da máquina.
 
 Empacote o binário em cada arquitetura usando os recursos da mesma release oficial. O script confere o SHA-256 do pacote upstream e imprime a linha de checksum do novo arquivo. Use um diretório de saída vazio.
 
 ```bash
-tag=caio-v0.177.4-r1
+tag=caio-v0.179.0-r1
 commit=$(git rev-parse HEAD)
 scripts/caio/package "$tag" aarch64-apple-darwin /caminho/do/binario-mac "$commit" /caminho/dos/artefatos
 scripts/caio/package "$tag" x86_64-unknown-linux-gnu /caminho/do/binario-linux "$commit" /caminho/dos/artefatos-linux
